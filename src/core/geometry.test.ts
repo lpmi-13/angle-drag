@@ -3,7 +3,9 @@ import {
   BOARD_BOUNDS,
   CLEARANCE_PX,
   angleSum,
+  clearancesFor,
   evaluatePolygon,
+  evaluateVertex,
   interiorAngles,
   isValidPolygon,
   segmentDistance,
@@ -90,7 +92,7 @@ describe("evaluatePolygon", () => {
     expect(evaluatePolygon(apexAt(-40), desktop).ok).toBe(false);
   });
 
-  it("keeps a nearly flat corner from becoming flat", () => {
+  it("lets a corner of four or more points go flat and on into a dent", () => {
     const s = desktop.pxPerUnit;
     const square = (bulgePx: number): Point[] => [
       { x: -200, y: -200 },
@@ -99,10 +101,25 @@ describe("evaluatePolygon", () => {
       { x: 200, y: 200 },
       { x: -200, y: 200 },
     ];
-    expect(isValidPolygon(square(CLEARANCE_PX.turn + 0.05), desktop)).toBe(true);
-    expect(isValidPolygon(square(CLEARANCE_PX.turn - 0.05), desktop)).toBe(false);
-    expect(evaluatePolygon(square(0), desktop).ok).toBe(false);
-    expect(evaluatePolygon(square(-1e-7), desktop).ok).toBe(false);
+    for (const bulge of [20, 0, -1e-7, -60]) expect(isValidPolygon(square(bulge), desktop)).toBe(true);
+    const dent = interiorAngles(square(-60));
+    expect(dent[1]).toBeGreaterThan(180);
+    expect(dent.reduce((a, b) => a + b, 0)).toBeCloseTo(angleSum(5), 9);
+  });
+
+  it("stops a dent the edge clearance before it reaches the far side", () => {
+    const s = desktop.pxPerUnit;
+    // The top-middle point pushed down toward the bottom side.
+    const dented = (gapPx: number): Point[] => [
+      { x: -200, y: -200 },
+      { x: 0, y: 200 - gapPx / s },
+      { x: 200, y: -200 },
+      { x: 200, y: 200 },
+      { x: -200, y: 200 },
+    ];
+    expect(isValidPolygon(dented(CLEARANCE_PX.edge + 0.05), desktop)).toBe(true);
+    expect(isValidPolygon(dented(CLEARANCE_PX.edge - 0.05), desktop)).toBe(false);
+    expect(evaluatePolygon(dented(-10), desktop).ok).toBe(false);
   });
 
   it("keeps neighboring points far enough apart to grab separately", () => {
@@ -168,5 +185,52 @@ describe("evaluatePolygon", () => {
     const small: Point[] = regularSlots(10, { x: 0, y: 0 }, 140);
     const { margin } = evaluatePolygon(small, phone);
     expect(isValidPolygon(small, phone, margin - 1e-9)).toBe(true);
+  });
+});
+
+describe("clearances for many points", () => {
+  it("are the fixed pixel clearances up to ten points, on a phone or a desktop", () => {
+    for (const s of [0.22, 0.29, 0.5]) {
+      for (let n = MIN_POINTS; n <= 10; n++) {
+        const c = clearancesFor(n, s);
+        expect(c.neighbor).toBe(CLEARANCE_PX.neighbor);
+        expect(c.turn).toBe(CLEARANCE_PX.turn);
+        expect(c.edge).toBe(CLEARANCE_PX.edge);
+      }
+    }
+  });
+
+  it("ease as points are added, so a regular shape with a hundred points is still valid", () => {
+    let last = clearancesFor(10, 0.29);
+    for (let n = 11; n <= MAX_POINTS; n++) {
+      const c = clearancesFor(n, 0.29);
+      expect(c.turn).toBeLessThanOrEqual(last.turn);
+      expect(c.neighbor).toBeLessThanOrEqual(last.neighbor);
+      expect(c.turn).toBeGreaterThan(0);
+      last = c;
+      expect(evaluatePolygon(regularSlots(n, { x: 0, y: 0 }, 400), { ...desktop, pxPerUnit: 0.29 }).margin).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("evaluateVertex", () => {
+  it("agrees with the full check whenever only that vertex has moved", () => {
+    let seed = 3;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    for (const n of [3, 4, 5, 8, 20, 60]) {
+      const start = regularSlots(n, { x: 0, y: 0 }, 380);
+      for (let trial = 0; trial < 300; trial++) {
+        const i = Math.floor(random() * n);
+        const reach = random() < 0.5 ? 60 : 900;
+        const moved = start.slice();
+        moved[i] = { x: start[i]!.x + (random() - 0.5) * reach, y: start[i]!.y + (random() - 0.5) * reach };
+        const full = isValidPolygon(moved, phone);
+        const local = evaluateVertex(moved, i, phone);
+        expect(local.ok && local.margin >= 0).toBe(full);
+      }
+    }
   });
 });

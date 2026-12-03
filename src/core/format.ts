@@ -25,3 +25,9 @@ export function spokenAngle(deg: number, exact: boolean): string {
 export const isRightAngle = (deg: number): boolean => Math.abs(deg - 90) < 0.05;
 
 export const pointsLabel = (n: number): string => `${n} ${n === 1 ? "point" : "points"}`;
+
+/** "B", "B and D", "B, D and F". */
+export function listIds(ids: readonly string[]): string {
+  if (ids.length <= 1) return ids.join("");
+  return `${ids.slice(0, -1).join(", ")} and ${ids[ids.length - 1]}`;
+}

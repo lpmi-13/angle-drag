@@ -14,6 +14,7 @@ import {
   INITIAL_RADIUS,
   MAX_POINTS,
   MIN_POINTS,
+  VERTEX_IDS,
   assignSlots,
   chooseInsertEdge,
   chooseRemoval,
@@ -82,7 +83,7 @@ describe("adding a point", () => {
     expect(interiorAngles(ins.vertices)[ins.index]).toBeCloseTo(180, 9);
   });
 
-  it("turns the triangle into an upright square, then on up to ten points", () => {
+  it("turns the triangle into an upright square, then on up to a hundred points", () => {
     let shape = initialTriangle();
     for (let n = MIN_POINTS + 1; n <= MAX_POINTS; n++) {
       shape = add(shape);
@@ -99,8 +100,25 @@ describe("adding a point", () => {
         expect(ys[0]).toBe(ys[1]);
         expect(ys[2]).toBe(ys[3]);
       }
+      if (n === 10) expect(ids(shape)).toBe("ABCDEFGHIJ");
     }
-    expect(ids(shape)).toBe("ABCDEFGHIJ");
+    // Letters keep running in order round the shape, into subscripts after Z.
+    expect(ids(shape)).toBe(VERTEX_IDS.join(""));
+  });
+
+  it("names a hundred points without repeats: A to Z, then A₁ to Z₁, and on", () => {
+    expect(VERTEX_IDS).toHaveLength(MAX_POINTS);
+    expect(new Set(VERTEX_IDS).size).toBe(MAX_POINTS);
+    expect(VERTEX_IDS.slice(0, 3)).toEqual(["A", "B", "C"]);
+    expect(VERTEX_IDS.slice(25, 28)).toEqual(["Z", "A₁", "B₁"]);
+    expect(VERTEX_IDS[MAX_POINTS - 1]).toBe("V₃");
+  });
+
+  it("keeps the starting size as the count climbs to a hundred", () => {
+    let shape = initialTriangle();
+    while (shape.length < MAX_POINTS) shape = add(shape);
+    const c = boundsCenter(boundingBox(shape));
+    for (const v of shape) expect(distance(v, c)).toBeCloseTo(INITIAL_RADIUS, 0);
   });
 });
 
@@ -139,7 +157,7 @@ describe("removing a point", () => {
     const c = boundsCenter(boundingBox(shape));
     expect(c.x).toBeCloseTo(0, 4);
     expect(c.y).toBeCloseTo(0, 4);
-    for (const v of shape) expect(distance(v, { x: 0, y: 105 })).toBeCloseTo(INITIAL_RADIUS, 3);
+    for (const v of shape) expect(distance(v, { x: 0, y: INITIAL_RADIUS / 4 })).toBeCloseTo(INITIAL_RADIUS, 3);
   });
 });
 

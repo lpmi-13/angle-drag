@@ -10,7 +10,7 @@ import {
   type Point,
   type Vertex,
 } from "./geometry";
-import { polarMorph } from "./morph";
+import { polarMorph, viewpoint } from "./morph";
 import { initialTriangle, insertVertex, planReset, regularTarget } from "./regularPolygon";
 
 const ctx = { bounds: BOARD_BOUNDS, pxPerUnit: 0.3 };
@@ -92,6 +92,55 @@ describe("polarMorph", () => {
       const plan = planReset(frame);
       expectContinuousFill(frame, plan.targets, first.center(e));
     }
+  });
+
+  it("morphs a dented shape round a point it can all be seen from, not its centroid", () => {
+    // A square with its top side pushed deep into it: the centroid sits in the
+    // notch's shadow, but the bottom middle sees every side.
+    const notched: Point[] = [
+      { x: -200, y: -200 },
+      { x: -40, y: -200 },
+      { x: 0, y: 120 },
+      { x: 40, y: -200 },
+      { x: 200, y: -200 },
+      { x: 200, y: 200 },
+      { x: -200, y: 200 },
+    ];
+    const c = viewpoint(notched)!;
+    expect(c).not.toBeNull();
+    expect(c.y).toBeGreaterThan(120);
+    expectContinuousFill(notched, regularTarget(notched, notched, ctx));
+  });
+
+  it("sends each point straight to its place when no point sees the whole shape", () => {
+    // A hook: no point can see inside both of its arms.
+    const hook: Point[] = [
+      { x: -300, y: -300 },
+      { x: 300, y: -300 },
+      { x: 300, y: 300 },
+      { x: -100, y: 300 },
+      { x: -100, y: 100 },
+      { x: 100, y: 100 },
+      { x: 100, y: -100 },
+      { x: -200, y: -100 },
+      { x: -200, y: 300 },
+      { x: -300, y: 300 },
+    ];
+    expect(viewpoint(hook)).toBeNull();
+    const target = regularTarget(hook, hook, ctx);
+    const morph = polarMorph(hook, target);
+    // No point goes the long way round: each travels no further than straight there.
+    hook.forEach((p, i) => {
+      let travelled = 0;
+      let prev = p;
+      for (let k = 1; k <= 60; k++) {
+        const q = morph.at(easeInOut(k / 60))[i]!;
+        travelled += distance(prev, q);
+        prev = q;
+      }
+      expect(travelled).toBeCloseTo(distance(p, target[i]!), 6);
+    });
+    expect(morph.at(1)).toEqual(target);
   });
 
   it("moves each vertex smoothly, with no jumps between frames", () => {

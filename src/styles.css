@@ -86,8 +86,8 @@ body {
   --pad-y: clamp(0.75rem, 2.4vh, 1.75rem);
   /* The board is sized from the viewport alone, so nothing else on the page
      can resize it (and shift the points) mid-drag. */
-  --board-max: clamp(240px, 100vh - 20rem, 600px);
-  --board-max: clamp(240px, 100dvh - 20rem, 600px);
+  --board-max: clamp(240px, 100vh - 18.5rem, 600px);
+  --board-max: clamp(240px, 100dvh - 18.5rem, 600px);
   display: flex;
   flex-direction: column;
   min-height: 100vh;
@@ -146,6 +146,18 @@ body {
   color: var(--text);
   font-weight: 700;
 }
+.key {
+  display: inline-block;
+  min-width: 1.5em;
+  padding: 0 0.3em;
+  border: 1px solid var(--surface-edge);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: #fff;
+  color: var(--text);
+  font: 650 0.875em/1.35 var(--font);
+  text-align: center;
+}
 
 .brand {
   grid-area: brand;
@@ -160,7 +172,7 @@ body {
   letter-spacing: -0.005em;
   white-space: nowrap;
 }
-@media (max-width: 369px) {
+@media (max-width: 399px) {
   .brand__name {
     position: absolute;
     width: 1px;
@@ -200,7 +212,6 @@ body {
   grid-template-columns: minmax(0, 1fr);
   grid-template-areas:
     "stage"
-    "angles"
     "controls";
   justify-items: center;
   align-content: center;
@@ -221,69 +232,23 @@ body {
   flex: none;
 }
 
-/* ---------------------------------------------------------------- angle list */
-
-.angles {
-  --gap: 0.25rem;
-  /* Five to a row on any phone wider than 360px. */
-  --item-w: min(4.25rem, calc((100vw - 2 * var(--pad-x) - 4 * var(--gap)) / 5));
-  grid-area: angles;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-content: flex-start;
-  gap: 0.15rem var(--gap);
-  max-width: calc(5 * var(--item-w) + 4 * var(--gap));
-  /* Room reserved for two rows, so the buttons below never move as points
-     come and go. */
-  min-height: calc(2 * 2rem + 0.15rem);
-}
-.angles__item {
-  width: var(--item-w);
-  height: 2rem;
-  display: flex;
-  align-items: baseline;
-  justify-content: center;
-  gap: 0.25rem;
-  padding: 0.3rem 0.2rem;
-  border-radius: 8px;
-  transition: background 0.16s ease;
-}
-.angles__id {
-  font-size: 0.8125rem;
-  font-weight: 700;
-  color: var(--muted);
-}
-.angles__value {
-  /* wide enough for "144.3°" so a column of values lines up */
-  min-width: 2.95em;
-  font-size: 0.9375rem;
-  font-weight: 650;
-}
-.angles__item.is-linked {
-  background: var(--accent-wash);
-  box-shadow: inset 0 0 0 1.5px var(--accent-ink);
-}
-.angles__item.is-linked .angles__id {
-  color: var(--accent-ink);
-}
-
 /* ---------------------------------------------------------------- controls */
 
 .controls {
   grid-area: controls;
+  container: controls / inline-size;
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 0.35rem;
 }
+/* Two by two: fewer on the left, more on the right; one point on top, half or
+   twice as many below. */
 .controls__count {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  display: grid;
+  /* Equal columns, never narrower than the longest label. */
+  grid-template-columns: repeat(2, 1fr);
   gap: 0.625rem;
 }
 
@@ -322,12 +287,34 @@ body {
   background: #e5edf1;
   border-color: #c6d6de;
 }
+/* When two full labels don't fit side by side, show "Remove", "Double" and so
+   on; "point" and "points" stay in each button's accessible name. */
+@container controls (max-width: 25.25rem) {
+  .btn__noun {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+}
+
 .btn__icon {
+  flex: none;
   width: 1rem;
   font-size: 1.3rem;
   font-weight: 500;
   line-height: 1;
   text-align: center;
+}
+.btn__icon--factor {
+  width: auto;
+  min-width: 1rem;
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
 }
 
 .btn--quiet {
@@ -381,18 +368,19 @@ body {
   vector-effect: non-scaling-stroke;
 }
 
-/* Angle marks: an arc in each corner, a square for a right angle. */
+/* The angle on show: an arc in its corner (a square for a right angle). */
 .arc {
   fill: var(--accent);
   stroke: var(--accent-ink);
-  stroke-width: 1.5;
+  stroke-width: 1.75;
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
-  transition: opacity 0.14s ease;
+  opacity: 0;
+  transition: opacity 0.4s ease;
 }
-.arc.is-linked {
-  fill: #cdb8e5;
-  stroke-width: 2;
+.arc.is-shown {
+  opacity: 1;
+  transition-duration: 0.1s;
 }
 
 /* One tick across every side once all sides are equal. */
@@ -427,49 +415,50 @@ body {
   vector-effect: non-scaling-stroke;
 }
 
-.leader {
-  stroke: var(--accent-ink);
-  stroke-width: 1.25;
-  vector-effect: non-scaling-stroke;
-  opacity: 0;
-}
-.leader.is-shown {
-  opacity: 0.85;
-}
-
-.labels,
-.leaders {
+/* …and its value, large, just outside the corner. It fades out where it was. */
+.readout {
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.4s ease;
 }
-.chip__bg {
+.readout.is-shown {
+  opacity: 1;
+  transition-duration: 0.1s;
+}
+.readout__bg {
   fill: #fff;
-  fill-opacity: 0.94;
-  stroke: rgba(107, 85, 155, 0.3);
-  stroke-width: 1;
-}
-.chip__text {
-  font-family: var(--font);
-  font-size: 14px;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  fill: var(--text);
-}
-.is-compact .chip__text {
-  font-size: 13px;
-}
-.chip.is-linked .chip__bg {
   stroke: var(--accent-ink);
   stroke-width: 1.5;
 }
+.readout__name,
+.readout__value {
+  font-family: var(--font);
+  font-variant-numeric: tabular-nums;
+}
+.readout__name {
+  font-size: 15px;
+  font-weight: 700;
+  fill: var(--accent-ink);
+}
+.readout__value {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  fill: var(--text);
+}
+.is-compact .readout__name {
+  font-size: 14px;
+}
+.is-compact .readout__value {
+  font-size: 19px;
+}
 
-.arc.is-leaving,
-.chip.is-leaving,
 .handle.is-leaving {
   opacity: 0;
   transition: opacity 0.14s ease;
 }
 
-/* Points: lettered handles with a generous invisible hit area. */
+/* Points: handles with a generous invisible hit area, lettered while there is room. */
 .handle {
   cursor: grab;
   outline: none;
@@ -489,11 +478,19 @@ body {
   stroke-width: 2.5;
 }
 .handle__letter {
+  display: none;
   font-family: var(--font);
   font-size: 12px;
   font-weight: 700;
   fill: var(--ring);
   pointer-events: none;
+}
+.has-letters .handle__letter {
+  display: inline;
+}
+/* Small points: a lighter outline so they stay dots, not rings. */
+.is-dense .handle__dot {
+  stroke-width: 1.75;
 }
 .handle__ring,
 .handle__focus {
@@ -733,42 +730,10 @@ body {
 
 /* ---------------------------------------------------------------- layouts */
 
-/* Roomy screens: the angle list stands beside the board. */
+/* Roomy screens: a bigger board. */
 @media (min-width: 1000px) and (min-height: 620px) {
   .screen {
-    --board-max: clamp(320px, 100dvh - 15.5rem, 640px);
-  }
-  .workspace {
-    grid-template-columns: minmax(0, 1fr) minmax(0, var(--board-max)) minmax(0, 1fr);
-    grid-template-areas:
-      ". stage angles"
-      ". controls .";
-    column-gap: clamp(1.5rem, 3vw, 3rem);
-  }
-  .angles {
-    flex-direction: column;
-    flex-wrap: nowrap;
-    align-self: center;
-    justify-self: start;
-    max-width: none;
-    min-height: 0;
-    gap: 0.15rem;
-  }
-  .angles__item {
-    width: auto;
-    min-width: 7.25rem;
-    height: 2.25rem;
-    justify-content: flex-start;
-    gap: 0.75rem;
-    padding: 0.35rem 0.75rem;
-  }
-  .angles__id {
-    width: 0.9rem;
-    font-size: 0.875rem;
-  }
-  .angles__value {
-    font-size: 1.125rem;
-    min-width: 3.3em;
+    --board-max: clamp(320px, 100dvh - 19rem, 680px);
   }
 }
 
@@ -779,10 +744,9 @@ body {
     --board-max: clamp(200px, min(100dvh - 2 * var(--pad-y), 100vw - 2 * var(--pad-x) - 20rem), 520px);
     display: grid;
     grid-template-columns: var(--board-max) minmax(15rem, 24rem);
-    grid-template-rows: auto auto 1fr;
+    grid-template-rows: auto 1fr;
     grid-template-areas:
       "stage top"
-      "stage angles"
       "stage controls";
     justify-content: center;
     align-content: center;
@@ -813,20 +777,13 @@ body {
   .stage {
     align-self: center;
   }
-  .angles {
-    --item-w: 4.25rem;
-    justify-content: flex-start;
-    justify-self: start;
-    max-width: calc(4 * var(--item-w) + 3 * var(--gap));
-    min-height: calc(3 * 2rem + 0.3rem);
-  }
   .controls {
     align-items: stretch;
     align-self: start;
     width: 100%;
   }
   .controls__count {
-    justify-content: stretch;
+    width: 100%;
   }
   .btn--count {
     flex: 1 0 auto;
@@ -838,35 +795,25 @@ body {
   }
 }
 
-/* Very narrow phones: stack the letter over its value to keep five a row,
-   and tighten the buttons so both fit on one line. */
+/* Very narrow phones: tighten the buttons so two fit on a line. */
 @media (max-width: 359px) {
   .screen {
-    --board-max: clamp(200px, 100dvh - 21.5rem, 600px);
+    /* The vertical padding grows with the viewport (2.4vh a side), so the reserve does too. */
+    --board-max: clamp(200px, 95.2dvh - 15rem, 600px);
+  }
+  .workspace {
+    row-gap: 0.5rem;
+  }
+  .controls {
+    gap: 0.2rem;
+  }
+  .controls__count {
+    gap: 0.5rem;
   }
   .btn--count {
     min-width: 7.5rem;
-  }
-  .btn__noun {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-  }
-  .angles {
-    min-height: calc(2 * 2.7rem + 0.15rem);
-  }
-  .angles__item {
-    height: 2.7rem;
-    flex-direction: column;
-    align-items: center;
-    gap: 0;
-    padding: 0.2rem 0;
-  }
-  .angles__value {
-    min-width: 0;
+    min-height: 44px;
+    padding-block: 0.45rem;
   }
 }
 
@@ -885,9 +832,6 @@ body {
   .board__dot {
     opacity: 0.7;
   }
-  .chip__bg {
-    stroke: var(--accent-ink);
-  }
   .btn--count {
     border-color: var(--text);
   }
@@ -896,7 +840,7 @@ body {
 @media (forced-colors: active) {
   .board__surface,
   .shape__fill,
-  .chip__bg,
+  .readout__bg,
   .handle__dot,
   .arc {
     fill: Canvas;
@@ -907,11 +851,11 @@ body {
   .handle__dot,
   .tether__line,
   .tether__end,
-  .leader,
-  .chip__bg {
+  .readout__bg {
     stroke: CanvasText;
   }
-  .chip__text,
+  .readout__name,
+  .readout__value,
   .handle__letter {
     fill: CanvasText;
   }

@@ -4,9 +4,12 @@ import {
   boundsCenter,
   centroid,
   distance,
-  evaluatePolygon,
   lerpPoint,
   midpoint,
+  REFERENCE_RADIUS,
+  clearancesFor,
+  regularMeasures,
+  vertexAverage,
   type Bounds,
   type Point,
   type ValidityContext,
@@ -14,13 +17,27 @@ import {
 } from "./geometry";
 
 export const MIN_POINTS = 3;
-export const MAX_POINTS = 10;
+export const MAX_POINTS = 100;
 
-/** Letters for vertex IDs; there are never more than MAX_POINTS at once. */
-export const VERTEX_IDS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"] as const;
+const SUBSCRIPTS = "₀₁₂₃₄₅₆₇₈₉";
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-/** Circumradius of the starting triangle, in viewBox units. */
-export const INITIAL_RADIUS = 420;
+/**
+ * Names for vertices, enough for MAX_POINTS at once: A to Z, then A₁ to Z₁,
+ * A₂ to Z₂ and so on, the way geometry names many points.
+ */
+export const VERTEX_IDS: readonly string[] = Array.from({ length: MAX_POINTS }, (_, k) => {
+  const round = Math.floor(k / LETTERS.length);
+  const sub = round ? [...String(round)].map((d) => SUBSCRIPTS[Number(d)]).join("") : "";
+  return LETTERS[k % LETTERS.length]! + sub;
+});
+
+/**
+ * Circumradius of the starting triangle, in viewBox units: the largest that
+ * lets the hexagon it doubles into keep the triangle's corners and still fit
+ * the region (its bottom point lands on the region's lower edge).
+ */
+export const INITIAL_RADIUS = REFERENCE_RADIUS;
 
 /** Clearance a regular target keeps beyond the drag rules, in screen pixels. */
 const TARGET_MARGIN_PX = 6;
@@ -49,26 +66,24 @@ export function unitExtent(n: number): Bounds {
   return boundingBox(regularSlots(n, { x: 0, y: 0 }, 1));
 }
 
-/** Smallest radius at which a regular n-gon keeps every clearance comfortably. */
-function minimumRadius(n: number, ctx: ValidityContext, ceiling: number): number {
-  const loose: ValidityContext = {
-    ...ctx,
-    bounds: { minX: -Infinity, minY: -Infinity, maxX: Infinity, maxY: Infinity },
-  };
-  const fits = (r: number) => {
-    const e = evaluatePolygon(regularSlots(n, { x: 0, y: 0 }, r), loose);
-    return e.ok && e.margin >= TARGET_MARGIN_PX;
-  };
-  if (fits(1e-3)) return 0;
-  if (!fits(ceiling)) return ceiling;
-  let lo = 1e-3;
-  let hi = ceiling;
-  for (let i = 0; i < 40; i++) {
-    const mid = (lo + hi) / 2;
-    if (fits(mid)) hi = mid;
-    else lo = mid;
-  }
-  return hi;
+/**
+ * Smallest radius at which a regular n-gon keeps every clearance comfortably:
+ * TARGET_MARGIN_PX to spare, or less when the clearances themselves are small.
+ * Every measurement of a regular shape grows in step with its radius, so this
+ * is exact, with no search.
+ */
+export function minimumRadius(n: number, ctx: ValidityContext, ceiling = Infinity): number {
+  const m = regularMeasures(n);
+  const c = clearancesFor(n, ctx.pxPerUnit);
+  const triangle = n === 3;
+  const spare = Math.min(TARGET_MARGIN_PX, 0.75 * Math.min(c.neighbor, triangle ? c.turn : c.edge));
+  const s = ctx.pxPerUnit;
+  const r = Math.max(
+    (c.neighbor + spare) / (m.side * s),
+    triangle ? (c.turn + spare) / (m.turn * s) : (c.edge + spare) / (m.edge * s),
+    (c.area + spare) / (m.rootArea * s),
+  );
+  return Math.min(ceiling, r * (1 + 1e-9));
 }
 
 /**
@@ -244,11 +259,28 @@ export function planReset(drawn: readonly Vertex[]): ResetPlan {
   const n = drawn.length;
   // A wrong letter costs more than any amount of travel.
   const mismatch = 1e12;
+  // With many points, only A, B and C and the few points nearest each corner
+  // can win, so the search is limited to them.
+  const pool = new Set<number>();
+  if (n <= 12) drawn.forEach((_, i) => pool.add(i));
+  else {
+    drawn.forEach((v, i) => {
+      if (final.some((c) => c.id === v.id)) pool.add(i);
+    });
+    for (const corner of final) {
+      drawn
+        .map((v, i) => ({ i, d: distance(v, corner) }))
+        .sort((a, b) => a.d - b.d)
+        .slice(0, 6)
+        .forEach(({ i }) => pool.add(i));
+    }
+  }
+  const order = [...pool].sort((a, b) => a - b);
   let best: { picks: number[]; shift: number; cost: number } | null = null;
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      for (let k = j + 1; k < n; k++) {
-        const picks = [i, j, k];
+  for (let ii = 0; ii < order.length; ii++) {
+    for (let jj = ii + 1; jj < order.length; jj++) {
+      for (let kk = jj + 1; kk < order.length; kk++) {
+        const picks = [order[ii]!, order[jj]!, order[kk]!];
         for (let shift = 0; shift < 3; shift++) {
           let cost = 0;
           picks.forEach((p, m) => {
@@ -287,4 +319,148 @@ export function planReset(drawn: readonly Vertex[]): ResetPlan {
     survivors: picks.map((p) => drawn[p]!.id),
     final: [...corners.slice(startAt), ...corners.slice(0, startAt)],
   };
+}
+
+// ------------------------------------------------------------------ double and halve
+
+/** Halve needs at least this many points; Double works while twice the points fit. */
+export const HALVE_FROM = 6;
+export const canDoubleCount = (n: number): boolean => n * 2 <= MAX_POINTS;
+export const canHalveCount = (n: number): boolean => n >= HALVE_FROM;
+/** Halving takes every other point, so an odd count keeps the larger half: 7 → 4. */
+export const halvedCount = (n: number): number => Math.ceil(n / 2);
+
+/** A regular n-gon by center, circumradius and the angle (radians, y down) of its first vertex; clockwise. */
+export function regularAt(n: number, center: Point, radius: number, phase: number): Point[] {
+  return Array.from({ length: n }, (_, k) => {
+    const a = phase + (2 * Math.PI * k) / n;
+    return { x: center.x + radius * Math.cos(a), y: center.y + radius * Math.sin(a) };
+  });
+}
+
+/**
+ * The regular polygon nearest to `points`, taken in their clockwise order:
+ * the least-squares center and turn, sized by the mean distance from that
+ * center. For points that are already regular it is the polygon itself.
+ */
+export function nearestRegular(points: readonly Point[]): { center: Point; radius: number; phase: number } {
+  const n = points.length;
+  const center = vertexAverage(points);
+  // The first Fourier term of the points: r·e^(i·phase) for a regular polygon.
+  let re = 0;
+  let im = 0;
+  points.forEach((p, k) => {
+    const a = (2 * Math.PI * k) / n;
+    const dx = p.x - center.x;
+    const dy = p.y - center.y;
+    re += dx * Math.cos(a) + dy * Math.sin(a);
+    im += dy * Math.cos(a) - dx * Math.sin(a);
+  });
+  const radius = points.reduce((sum, p) => sum + distance(p, center), 0) / n;
+  const phase = Math.hypot(re, im) > 1e-9 * n * Math.max(radius, 1) ? Math.atan2(im, re) : uprightAngles(n)[0]!;
+  return { center, radius, phase };
+}
+
+/**
+ * A regular n-gon as close as it can be to the given center and size: grown to
+ * the smallest comfortable size or shrunk to fit only when it must, then slid
+ * the shortest way into the drawing region.
+ */
+export function placeRegular(
+  n: number,
+  center: Point,
+  radius: number,
+  phase: number,
+  ctx: ValidityContext,
+): Point[] {
+  const b = ctx.bounds;
+  const ext = boundingBox(regularAt(n, { x: 0, y: 0 }, 1, phase));
+  const maxRadius =
+    Math.min((b.maxX - b.minX) / (ext.maxX - ext.minX), (b.maxY - b.minY) / (ext.maxY - ext.minY)) *
+    (1 - 1e-9);
+  const minRadius = Math.min(maxRadius, minimumRadius(n, ctx, maxRadius));
+  const r = Math.min(maxRadius, Math.max(minRadius, radius));
+  const inset = 1e-7;
+  const slide = (lo: number, hi: number, min: number, max: number) =>
+    lo < min + inset ? min + inset - lo : hi > max - inset ? max - inset - hi : 0;
+  const c = {
+    x: center.x + slide(center.x + r * ext.minX, center.x + r * ext.maxX, b.minX, b.maxX),
+    y: center.y + slide(center.y + r * ext.minY, center.y + r * ext.maxY, b.minY, b.maxY),
+  };
+  return regularAt(n, c, r, phase);
+}
+
+export interface Doubling {
+  /** The polygon with a new, collinear vertex in the middle of every side. */
+  vertices: Vertex[];
+  /** The new vertices' IDs, in order round the shape. */
+  added: string[];
+}
+
+/** Puts a new point in the middle of every side; the outline is unchanged. */
+export function doubleVertices(vertices: readonly Vertex[]): Doubling {
+  const n = vertices.length;
+  const used = new Set(vertices.map((v) => v.id));
+  const free = VERTEX_IDS.filter((l) => !used.has(l));
+  if (free.length < n) throw new Error("No vertex IDs left");
+  const out: Vertex[] = [];
+  vertices.forEach((v, i) => {
+    const m = midpoint(v, vertices[(i + 1) % n]!);
+    out.push(v, { id: free[i]!, x: m.x, y: m.y });
+  });
+  return { vertices: out, added: free.slice(0, n) };
+}
+
+/**
+ * Where a doubled shape settles: the regular polygon with twice the points
+ * whose every other corner is the regular shape nearest the original. From a
+ * regular shape the original corners stay put and only the new points move.
+ */
+export function doubleTarget(original: readonly Point[], ctx: ValidityContext): Point[] {
+  const { center, radius, phase } = nearestRegular(original);
+  return placeRegular(original.length * 2, center, radius, phase, ctx);
+}
+
+/**
+ * The points Halve takes: every other point, so no two neighbors go together.
+ * The selected point is always among them; past that, the newest points go
+ * first (by `history`, oldest first), as with Remove.
+ */
+export function chooseHalving(
+  vertices: readonly Vertex[],
+  selectedId: string | null,
+  history: readonly string[],
+): string[] {
+  const n = vertices.length;
+  if (!canHalveCount(n)) return [];
+  const take = n - halvedCount(n);
+  const rank = new Map(history.map((id, i) => [id, i]));
+  const selected = vertices.findIndex((v) => v.id === selectedId);
+  // Compare by the newest point taken, then the next newest, and so on.
+  const newer = (a: number[], b: number[]) => {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
+    return false;
+  };
+  let best: number[] = [];
+  let bestKey: number[] | null = null;
+  for (let start = 0; start < n; start++) {
+    const picks = Array.from({ length: take }, (_, j) => (start + 2 * j) % n);
+    if (selected >= 0 && !picks.includes(selected)) continue;
+    const key = picks.map((i) => rank.get(vertices[i]!.id) ?? -1).sort((a, b) => b - a);
+    if (!bestKey || newer(key, bestKey)) {
+      best = picks;
+      bestKey = key;
+    }
+  }
+  return best.sort((a, b) => a - b).map((i) => vertices[i]!.id);
+}
+
+/**
+ * Where the points left after halving settle: the regular shape nearest them.
+ * Halving a regular shape with an even count leaves a regular shape, which
+ * stays exactly where it is.
+ */
+export function halveTarget(kept: readonly Point[], ctx: ValidityContext): Point[] {
+  const { center, radius, phase } = nearestRegular(kept);
+  return placeRegular(kept.length, center, radius, phase, ctx);
 }

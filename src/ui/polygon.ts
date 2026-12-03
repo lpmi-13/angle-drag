@@ -14,20 +14,30 @@ import { polarMorph } from "../core/morph";
 import {
   MAX_POINTS,
   MIN_POINTS,
+  canDoubleCount,
+  canHalveCount,
+  chooseHalving,
   chooseRemoval,
+  doubleTarget,
+  doubleVertices,
   flattenPoint,
+  halveTarget,
   initialTriangle,
   insertVertex,
   planReset,
   regularTarget,
 } from "../core/regularPolygon";
-import { Layers } from "./layers";
+import { Layers, type Readout } from "./layers";
 
 /** Motion timings, in milliseconds. */
 const MORPH_MS = 600;
 const FLATTEN_MS = 140;
+/** Halving folds several corners in at once: the main event, so slower than one flatten (but quicker than an entrance). */
+const FOLD_MS = 400;
 /** Quiet time after the last arrow-key nudge before announcing the result. */
 const SETTLE_MS = 700;
+/** How long a point's angle stays on show after the press (or key) that showed it. */
+const READOUT_MS = 3000;
 /** Arrow keys move a point this many screen pixels (with Shift: the larger). */
 const NUDGE_PX = 1;
 const NUDGE_BIG_PX = 10;
@@ -41,21 +51,20 @@ export type BoardEvent =
   /** Remove was asked for with only three points left. */
   | { kind: "minimum" }
   /** A count change or reset finished. */
-  | { kind: "added" | "removed" | "reset" };
+  | { kind: "added" | "removed" | "doubled" | "halved" | "reset" };
 
-export interface FrameInfo {
-  vertices: readonly Vertex[];
-  angles: readonly number[];
-  exact: boolean;
-  /** The point to emphasize in readouts: the one being dragged, else the selected one. */
-  highlighted: string | null;
-}
+/** Which button's effect is being previewed on the board. */
+export type Preview = "remove" | "halve" | null;
+
+const NONE: ReadonlySet<string> = new Set();
 
 export interface BoardOptions {
   helpId: string;
   reducedMotion: boolean;
-  /** Every drawn frame, so readouts can follow along. */
-  onFrame(info: FrameInfo): void;
+  /** A point gained keyboard focus (its ID), or the keyboard left the shape (null). */
+  onKeyboardFocus(id: string | null): void;
+  /** A point's angle went on show. */
+  onReadout(id: string): void;
   /** The number of points changed. */
   onCount(n: number): void;
   /** Busy, pristine or selection state changed; refresh the controls. */
@@ -126,11 +135,17 @@ export class PolygonBoard {
   private tether: { from: Point; to: Point } | null = null;
   private leaving = new Set<string>();
   private entering = new Set<string>();
-  private doomed: string | null = null;
+  /** Points the previewed button would take, marked while the learner is about to press it. */
+  private doomed: ReadonlySet<string> = NONE;
   private settleTimer: number | undefined;
   private blockedAt = -Infinity;
   /** The click that follows a press on a point belongs to that press, not to the board. */
   private swallowClick = false;
+  /** The angle on show, for the point pressed (or reached by keyboard) last. */
+  private readout: Readout | null = null;
+  private readoutTimer: number | undefined;
+  /** Set while a press moves focus to its point, so that focus isn't taken for the keyboard's. */
+  private pointerFocusing = false;
 
   constructor(opts: BoardOptions) {
     this.opts = opts;
@@ -150,6 +165,8 @@ export class PolygonBoard {
     svg.addEventListener("touchstart", this.onTouchStart, { passive: false });
     svg.addEventListener("click", this.onClick);
     svg.addEventListener("keydown", this.onKeyDown);
+    svg.addEventListener("focusin", this.onFocusIn);
+    svg.addEventListener("focusout", this.onFocusOut);
     document.addEventListener("visibilitychange", this.onVisibility);
     window.addEventListener("blur", this.onWindowBlur);
 
@@ -190,6 +207,19 @@ export class PolygonBoard {
     return !this.busy && this.vertices.length > MIN_POINTS;
   }
 
+  canDouble(): boolean {
+    return !this.busy && canDoubleCount(this.vertices.length);
+  }
+
+  canHalve(): boolean {
+    return !this.busy && canHalveCount(this.vertices.length);
+  }
+
+  /** The points Halve would take right now, in order round the shape. */
+  halvingCandidates(): string[] {
+    return chooseHalving(this.vertices, this.selected, this.history);
+  }
+
   /** The point Remove would take right now. */
   removalCandidate(): string | null {
     return chooseRemoval(this.vertices, this.selected, this.history);
@@ -215,15 +245,18 @@ export class PolygonBoard {
     if (reduced && this.timeline) this.finishTimeline();
   }
 
-  /** Mark the point Remove would take, while the learner hovers or focuses Remove. */
-  previewRemoval(on: boolean): void {
-    const next = on && this.canRemove() ? this.removalCandidate() : null;
-    if (next === this.doomed) return;
-    this.doomed = next;
+  /** Mark the points a button would take, while the learner hovers or focuses it. */
+  preview(which: Preview): void {
+    let next: string[] = [];
+    if (which === "remove" && this.canRemove()) next = [this.removalCandidate()!];
+    else if (which === "halve" && this.canHalve()) next = this.halvingCandidates();
+    if (next.length === this.doomed.size && next.every((id) => this.doomed.has(id))) return;
+    this.doomed = next.length ? new Set(next) : NONE;
     this.requestDraw();
   }
 
   focusPoint(id: string): void {
+    this.layers.setTabStop(id);
     this.layers.handle(id)?.focus({ preventScroll: true });
   }
 
@@ -240,6 +273,7 @@ export class PolygonBoard {
     this.vertices = ins.vertices;
     this.exact = false;
     this.pristine = false;
+    this.doomed = NONE;
     this.entering = new Set([ins.id]);
     this.opts.onCount(ins.vertices.length);
     const morph = polarMorph(ins.vertices, target);
@@ -276,7 +310,7 @@ export class PolygonBoard {
     const neighbor = rest[index % rest.length]!.id;
 
     if (this.selected === target) this.selected = null;
-    this.doomed = null;
+    this.doomed = NONE;
     this.exact = false;
     this.pristine = false;
     this.leaving = new Set([target]);
@@ -307,6 +341,82 @@ export class PolygonBoard {
     );
   }
 
+  /**
+   * Twice the points: a new point appears in the middle of every side, then the
+   * shape settles into the regular one with twice the corners. From a regular
+   * shape the old corners stay where they are and only the new points move out.
+   */
+  double(): void {
+    if (!this.canDouble()) return;
+    this.endDrag();
+    const before = this.vertices;
+    const { vertices: doubled, added } = doubleVertices(before);
+    const ids = doubled.map((v) => v.id);
+    const target = doubleTarget(before, this.ctx());
+    this.history.push(...added);
+    this.vertices = doubled;
+    this.exact = false;
+    this.pristine = false;
+    this.doomed = NONE;
+    this.entering = new Set(added);
+    this.opts.onCount(doubled.length);
+    const morph = polarMorph(doubled, target);
+    this.run([{ ids, durationMs: MORPH_MS, at: morph.at, center: morph.center }], () => {
+      this.vertices = withPositions(ids, target);
+      this.exact = true;
+      this.entering.clear();
+      this.opts.onEvent({ kind: "doubled" });
+    });
+  }
+
+  /**
+   * Half the points: every other corner folds flat into the side between its
+   * neighbors and goes, then what is left settles into a regular shape (it
+   * already is one when a regular shape with an even count is halved).
+   */
+  halve(): void {
+    if (!this.canHalve()) return;
+    const gone = new Set(this.halvingCandidates());
+    this.endDrag();
+    const before = this.vertices;
+    const beforeIds = before.map((v) => v.id);
+    const folded = before.map((v, i) => (gone.has(v.id) ? flattenPoint(before, i) : v));
+    const rest = before.filter((v) => !gone.has(v.id));
+    const restIds = rest.map((v) => v.id);
+    const finalPts = halveTarget(rest, this.ctx());
+    const settles = rest.some((v, i) => distance(v, finalPts[i]!) * this.layers.scale > 0.5);
+
+    if (this.selected && gone.has(this.selected)) this.selected = null;
+    this.doomed = NONE;
+    this.exact = false;
+    this.pristine = false;
+    this.leaving = new Set(gone);
+
+    const phases: Phase[] = [
+      {
+        ids: beforeIds,
+        durationMs: FOLD_MS,
+        at: (e) => before.map((v, i) => lerpPoint(v, folded[i]!, e)),
+        end: () => {
+          // The folded corners are flat now: drop them, and the count with them.
+          this.leaving.clear();
+          this.history = this.history.filter((h) => !gone.has(h));
+          this.vertices = rest;
+          this.opts.onCount(rest.length);
+        },
+      },
+    ];
+    if (settles) {
+      const morph = polarMorph(rest, finalPts);
+      phases.push({ ids: restIds, durationMs: MORPH_MS, at: morph.at, center: morph.center });
+    }
+    this.run(phases, () => {
+      this.vertices = withPositions(restIds, finalPts);
+      this.exact = true;
+      this.opts.onEvent({ kind: "halved" });
+    });
+  }
+
   /** Back to the starting triangle, from whatever is drawn now — even mid-transition. */
   reset(): void {
     if (this.isPristine) return;
@@ -321,7 +431,7 @@ export class PolygonBoard {
     this.leaving = new Set(ids.filter((id) => !plan.survivors.includes(id)));
     this.entering.clear();
     this.selected = null;
-    this.doomed = null;
+    this.doomed = NONE;
     this.exact = false;
 
     this.run([{ ids, durationMs: MORPH_MS, at: morph.at, center: morph.center }], () => {
@@ -357,8 +467,10 @@ export class PolygonBoard {
 
   private run(phases: Phase[], done: () => void): void {
     this.cancelTimeline();
-    // The transition announces its own outcome; drop any pending nudge summary.
+    // The transition announces its own outcome; drop any pending nudge summary,
+    // and the angle on show, which is about to change.
     window.clearTimeout(this.settleTimer);
+    this.hideReadout();
     this.timeline = { phases, index: 0, startedAt: performance.now(), center: null, done };
     this.opts.onStatus();
     if (this.reducedMotion) {
@@ -489,7 +601,10 @@ export class PolygonBoard {
       moved: false,
     };
     // Focus without a ring, so the arrow keys carry on from here.
+    this.pointerFocusing = true;
     this.focusPoint(id);
+    this.pointerFocusing = false;
+    this.showReadout(id, e.pointerType !== "mouse");
     this.layers.svg.classList.add("is-dragging");
     if (this.selected !== id) {
       this.selected = id;
@@ -532,6 +647,7 @@ export class PolygonBoard {
       /* already released */
     }
     svg.classList.remove("is-dragging");
+    this.releaseReadout();
     this.requestDraw();
     if (drag.moved) {
       this.refreshLabels();
@@ -544,11 +660,12 @@ export class PolygonBoard {
       this.swallowClick = false;
       return;
     }
-    // A tap on empty board clears the selection.
-    if (this.busy || !this.selected) return;
+    // A tap on empty board clears the selection and the angle on show.
+    if (this.busy) return;
     const p = this.toBoard(e);
     if (p && this.layers.hitTest(this.vertices, p, true)) return;
-    this.select(null);
+    this.hideReadout();
+    if (this.selected) this.select(null);
   };
 
   private readonly onVisibility = () => {
@@ -571,22 +688,81 @@ export class PolygonBoard {
       ArrowDown: [0, step],
     };
     const move = moves[e.key];
+    if (move || ["[", "]", "Enter", " ", "Delete", "Backspace"].includes(e.key)) {
+      // Keys at work on a point that a press focused: the keyboard has it now.
+      this.opts.onKeyboardFocus(id);
+    }
     if (move) {
       e.preventDefault();
-      if (!this.busy && !this.drag) this.nudge(id, move[0], move[1]);
+      if (!this.busy && !this.drag) {
+        this.nudge(id, move[0], move[1]);
+        this.showReadout(id, false);
+        this.releaseReadout();
+      }
       return;
     }
-    if (e.key === "Enter" || e.key === " ") {
+    if (e.key === "]" || e.key === "[") {
+      // The shape is one Tab stop; these step round its points.
       e.preventDefault();
-      if (!this.busy && !e.repeat) this.select(this.selected === id ? null : id);
+      const n = this.vertices.length;
+      const next = this.vertices[(this.indexOf(id) + (e.key === "]" ? 1 : n - 1)) % n]!;
+      this.focusPoint(next.id);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (!this.busy && !e.repeat) {
+        this.select(this.selected === id ? null : id);
+        this.showReadout(id, false);
+        this.releaseReadout();
+      }
     } else if (e.key === "Delete" || e.key === "Backspace") {
       e.preventDefault();
       this.remove(id, { focusNeighbor: true });
-    } else if (e.key === "Escape" && this.selected) {
+    } else if (e.key === "Escape" && (this.selected || this.readout)) {
       e.preventDefault();
-      this.select(null);
+      this.hideReadout();
+      if (this.selected) this.select(null);
     }
   };
+
+  private readonly onFocusIn = (e: FocusEvent) => {
+    const id = (e.target as Element | null)?.closest?.(".handle")?.getAttribute("data-id");
+    if (!id) return;
+    this.layers.setTabStop(id);
+    if (this.pointerFocusing) return;
+    // Reached by keyboard: show its angle, as a press would.
+    if (!this.busy) {
+      this.showReadout(id, false);
+      this.releaseReadout();
+    }
+    this.opts.onKeyboardFocus(id);
+  };
+
+  private readonly onFocusOut = (e: FocusEvent) => {
+    const next = e.relatedTarget as Element | null;
+    if (!next?.closest?.(".handle")) this.opts.onKeyboardFocus(null);
+  };
+
+  /** Shows the angle at `id` until released (or another point takes over). */
+  private showReadout(id: string, touch: boolean): void {
+    window.clearTimeout(this.readoutTimer);
+    this.readout = { id, touch };
+    this.requestDraw();
+    this.opts.onReadout(id);
+  }
+
+  /** The angle on show fades READOUT_MS after the press or key that showed it. */
+  private releaseReadout(): void {
+    window.clearTimeout(this.readoutTimer);
+    if (!this.readout) return;
+    this.readoutTimer = window.setTimeout(() => this.hideReadout(), READOUT_MS);
+  }
+
+  private hideReadout(): void {
+    window.clearTimeout(this.readoutTimer);
+    if (!this.readout) return;
+    this.readout = null;
+    this.requestDraw();
+  }
 
   private nudge(id: string, dxPx: number, dyPx: number): void {
     const s = this.layers.scale;
@@ -594,9 +770,9 @@ export class PolygonBoard {
     const v = this.vertices[i]!;
     const target = { x: v.x + dxPx / s, y: v.y + dyPx / s };
     const result = constrainMove(this.vertices, i, target, this.ctx(), gestureFloor(this.vertices, this.ctx()));
-    window.clearTimeout(this.settleTimer);
     if (distance(result.point, v) * s < 0.05) {
       // Say so (once in a while), since a keyboard user can't see the stop.
+      // Any summary of the moves before it still comes once they settle.
       const now = performance.now();
       if (now - this.blockedAt > 1500) {
         this.blockedAt = now;
@@ -604,6 +780,7 @@ export class PolygonBoard {
       }
       return;
     }
+    window.clearTimeout(this.settleTimer);
     this.moveVertex(id, result.point);
     this.requestDraw();
     this.settleTimer = window.setTimeout(() => {
@@ -644,18 +821,13 @@ export class PolygonBoard {
       exact,
       selected: this.selected,
       active: this.drag?.id ?? null,
-      doomed: this.timeline ? null : this.doomed,
+      doomed: this.timeline ? NONE : this.doomed,
       leaving: this.leaving,
       entering: this.entering,
       tether: this.tether,
+      readout: this.timeline ? null : this.readout,
     });
     this.layers.svg.classList.toggle("is-busy", this.busy);
-    this.opts.onFrame({
-      vertices,
-      angles,
-      exact,
-      highlighted: this.drag?.id ?? this.selected,
-    });
   }
 
   /**

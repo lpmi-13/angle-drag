@@ -1,4 +1,4 @@
-import { centroid, lerp, lerpPoint, type Point } from "./geometry";
+import { centroid, cross, lerp, lerpPoint, signedArea, sub, type Point } from "./geometry";
 
 const TAU = Math.PI * 2;
 
@@ -24,6 +24,69 @@ function increasingAngles(pts: readonly Point[], c: Point, first?: number): numb
   return out;
 }
 
+/** How far inside every side's line a viewpoint must be, relative to the shape's size. */
+const VIEW_SLACK = 1e-9;
+
+/** True when every side of `pts` faces `c` from the inside: the whole shape can be seen from c. */
+function seesAll(pts: readonly Point[], c: Point): boolean {
+  const n = pts.length;
+  let size = 0;
+  for (const p of pts) size = Math.max(size, Math.abs(p.x - c.x), Math.abs(p.y - c.y));
+  for (let i = 0; i < n; i++) {
+    const a = pts[i]!;
+    const e = sub(pts[(i + 1) % n]!, a);
+    if (cross(e, sub(c, a)) <= VIEW_SLACK * size * Math.hypot(e.x, e.y)) return false;
+  }
+  return true;
+}
+
+/**
+ * The region the whole of `pts` can be seen from (its kernel): every side's
+ * inner half-plane, intersected. Empty for a shape dented too far round.
+ */
+function kernel(pts: readonly Point[]): Point[] {
+  let big = 1;
+  for (const p of pts) big = Math.max(big, Math.abs(p.x), Math.abs(p.y));
+  big *= 4;
+  let region: Point[] = [
+    { x: -big, y: -big },
+    { x: big, y: -big },
+    { x: big, y: big },
+    { x: -big, y: big },
+  ];
+  const n = pts.length;
+  for (let i = 0; i < n && region.length; i++) {
+    const a = pts[i]!;
+    const e = sub(pts[(i + 1) % n]!, a);
+    const side = (p: Point) => cross(e, sub(p, a));
+    const next: Point[] = [];
+    region.forEach((p, k) => {
+      const q = region[(k + 1) % region.length]!;
+      const sp = side(p);
+      const sq = side(q);
+      if (sp >= 0) next.push(p);
+      if ((sp >= 0) !== (sq >= 0)) next.push(lerpPoint(p, q, sp / (sp - sq)));
+    });
+    region = next;
+  }
+  return region.length >= 3 && signedArea(region) > 0 ? region : [];
+}
+
+/**
+ * A point the whole shape can be seen from, to morph round: the suggested one
+ * or the centroid if they can, else the middle of the kernel. Null when no
+ * point can see the whole shape.
+ */
+export function viewpoint(pts: readonly Point[], suggested?: Point): Point | null {
+  if (suggested && seesAll(pts, suggested)) return suggested;
+  const c = centroid(pts);
+  if (seesAll(pts, c)) return c;
+  const k = kernel(pts);
+  if (!k.length) return null;
+  const m = centroid(k);
+  return seesAll(pts, m) ? m : null;
+}
+
 export interface Morph {
   /** Vertex positions at eased progress e in [0, 1]. */
   at(e: number): Point[];
@@ -40,12 +103,17 @@ export interface Morph {
  * vertex order and every gap under π, so each frame is too: the fill stays one
  * continuous, simple region the whole way, with no crossed edges.
  *
- * `startCenter` overrides the start shape's center, for a morph that begins
+ * `startCenter` suggests the start shape's center, for a morph that begins
  * from a frame of an interrupted one (which is star-shaped about that morph's
  * center, though not always about its own centroid).
+ *
+ * A dented shape may have no point it can all be seen from. Then each vertex
+ * goes straight to its place instead: no turning round a center, which would
+ * send some points the long way round.
  */
 export function polarMorph(start: readonly Point[], end: readonly Point[], startCenter?: Point): Morph {
-  const c0 = startCenter ?? centroid(start);
+  const c0 = viewpoint(start, startCenter);
+  if (!c0) return straightMorph(start, end);
   const c1 = centroid(end);
   const r0 = start.map((p) => Math.hypot(p.x - c0.x, p.y - c0.y));
   const r1 = end.map((p) => Math.hypot(p.x - c1.x, p.y - c1.y));
@@ -67,4 +135,15 @@ export function polarMorph(start: readonly Point[], end: readonly Point[], start
       return lerpPoint(c0, c1, Math.min(1, Math.max(0, e)));
     },
   };
+}
+
+/** Every vertex straight to its place. */
+function straightMorph(start: readonly Point[], end: readonly Point[]): Morph {
+  const at = (e: number): Point[] =>
+    e <= 0
+      ? start.map((p) => ({ x: p.x, y: p.y }))
+      : e >= 1
+        ? end.map((p) => ({ x: p.x, y: p.y }))
+        : start.map((p, i) => lerpPoint(p, end[i]!, e));
+  return { at, center: (e) => centroid(at(Math.min(1, Math.max(0, e)))) };
 }

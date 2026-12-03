@@ -1,41 +1,64 @@
 import { formatAngle, isRightAngle } from "../core/format";
-import { BOARD_HALF, midpoint, normalize, sub, type Bounds, type Point, type Vertex } from "../core/geometry";
-import { arcRadius, placeAngleLabels, type LabelSize } from "../core/labels";
+import {
+  BOARD_HALF,
+  clearancesFor,
+  distance,
+  midpoint,
+  normalize,
+  sub,
+  type Bounds,
+  type Point,
+  type Vertex,
+} from "../core/geometry";
+import { placeReadout } from "../core/readout";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /** On-screen sizes, in CSS pixels. */
-export const HANDLE_RADIUS = 12;
+const HANDLE_MAX = 12;
+/** Handles shrink as points crowd together, down to this. */
+const HANDLE_MIN = 3;
+/** A handle this big or bigger has room for its letter. */
+const LETTER_MIN_RADIUS = 10;
 const HIT_RADIUS = 22;
-const ARC_MAX = 28;
-/** Smaller arcs on a small board leave the labels room inside the shape. */
-const ARC_MAX_COMPACT = 22;
-/** An arc smaller than this would hide under its handle, so it is left out. */
-const ARC_MIN = HANDLE_RADIUS + 5;
+const ARC_RADIUS = 36;
+const ARC_RADIUS_COMPACT = 31;
 const TICK_HALF = 6;
+/** Equal-side ticks only while every side is at least this long. */
+const TICK_MIN_SIDE = 40;
+/** Readout text sizes; keep in step with .readout__value and .readout__name in styles.css. */
+const READOUT = { value: 22, name: 15, height: 38, pad: 11, gap: 7 };
+const READOUT_COMPACT = { value: 19, name: 14, height: 34, pad: 10, gap: 6 };
 /**
- * Room kept round the drawing region for handles, focus rings and outside
- * labels: 34px, trimmed on small boards so the shape keeps its share.
+ * Room kept round the drawing region for handles and focus rings: 34px,
+ * trimmed on small boards so the shape keeps its share.
  */
 const viewPad = (sizePx: number) => Math.min(34, Math.max(26, sizePx * 0.1));
 /** How far the visible board extends past the region vertices can reach. */
-const BOARD_OVERHANG_PX = HANDLE_RADIUS + 9;
+const BOARD_OVERHANG_PX = HANDLE_MAX + 9;
 const GRID_STEP = 50;
+
+/** The angle readout: which point it is for, and whether a finger is on it. */
+export interface Readout {
+  id: string;
+  touch: boolean;
+}
 
 export interface DrawState {
   vertices: readonly Vertex[];
   angles: readonly number[];
-  /** The shape is exactly regular: whole-degree labels and equal-side ticks. */
+  /** The shape is exactly regular: whole-degree values and equal-side ticks. */
   exact: boolean;
   selected: string | null;
   /** The point being dragged. */
   active: string | null;
-  /** The point Remove would take, while the learner is about to press it. */
-  doomed: string | null;
+  /** The points Remove or Halve would take, while the learner is about to press it. */
+  doomed: ReadonlySet<string>;
   leaving: ReadonlySet<string>;
   entering: ReadonlySet<string>;
   /** Where a blocked drag wants to be, drawn as a dashed tether. */
   tether: { from: Point; to: Point } | null;
+  readout: Readout | null;
 }
 
 function el<K extends keyof SVGElementTagNameMap>(
@@ -54,58 +77,49 @@ const f = (v: number) => (Math.round(v * 100) / 100).toString();
 interface HandleView {
   g: SVGGElement;
   letter: SVGTextElement;
-}
-
-interface LabelView {
-  g: SVGGElement;
-  rect: SVGRectElement;
-  text: SVGTextElement;
-  leader: SVGLineElement;
-}
-
-interface Corner {
-  arc: SVGPathElement;
+  circles: { hit: SVGCircleElement; focus: SVGCircleElement; ring: SVGCircleElement; dot: SVGCircleElement };
 }
 
 /**
  * The board's SVG, in separate layers so the fill never hides an outline,
- * label or handle. Geometry is in viewBox units; anything sized for the eye
- * (handles, labels, strokes) is drawn in CSS pixels by scaling it by
+ * readout or handle. Geometry is in viewBox units; anything sized for the eye
+ * (handles, the readout, strokes) is drawn in CSS pixels by scaling it by
  * 1 / pxPerUnit, so it stays the same size on any screen.
  */
 export class Layers {
   readonly svg: SVGSVGElement;
   private board: SVGRectElement;
   private boardGrid: SVGRectElement;
-  private gridPattern: SVGPatternElement;
   private gridDot: SVGCircleElement;
   private fill: SVGPathElement;
   private clipPath: SVGPathElement;
-  private arcs: SVGGElement;
+  private arc: SVGPathElement;
   private outline: SVGPathElement;
   private ticks: SVGPathElement;
   private tether: SVGGElement;
   private tetherLine: SVGLineElement;
   private tetherEnd: SVGCircleElement;
-  private leaders: SVGGElement;
-  private labels: SVGGElement;
+  private readout: SVGGElement;
+  private readoutBg: SVGRectElement;
+  private readoutName: SVGTextElement;
+  private readoutValue: SVGTextElement;
   private handles: SVGGElement;
 
   private handleViews = new Map<string, HandleView>();
-  private labelViews = new Map<string, LabelView>();
-  private cornerViews = new Map<string, Corner>();
   private handleOrder = "";
+  private tabStop: string | null = null;
+  private handleR = HANDLE_MAX;
+  private count = 0;
 
   private pxPerUnit = 0.5;
   private viewHalf = 600;
-  private charWidths: { digit: number; dot: number; degree: number } | null = null;
   private compact = false;
 
   constructor(helpId: string) {
     this.svg = el("svg", { class: "board__svg", role: "group", "aria-describedby": helpId });
 
     const defs = el("defs");
-    this.gridPattern = el("pattern", {
+    const gridPattern = el("pattern", {
       id: "board-grid",
       patternUnits: "userSpaceOnUse",
       x: -GRID_STEP / 2,
@@ -114,40 +128,45 @@ export class Layers {
       height: GRID_STEP,
     });
     this.gridDot = el("circle", { cx: GRID_STEP / 2, cy: GRID_STEP / 2, r: 2 }, "board__dot");
-    this.gridPattern.append(this.gridDot);
-    // Angle marks never spill past the outline, however flat the shape gets.
+    gridPattern.append(this.gridDot);
+    // The angle mark never spills past the outline, however the shape bends.
     const clip = el("clipPath", { id: "shape-clip" });
     this.clipPath = el("path");
     clip.append(this.clipPath);
-    defs.append(this.gridPattern, clip);
+    defs.append(gridPattern, clip);
 
     this.board = el("rect", {}, "board__surface");
-    const grid = el("rect", { fill: "url(#board-grid)" }, "board__grid");
+    this.boardGrid = el("rect", { fill: "url(#board-grid)" }, "board__grid");
     this.fill = el("path", {}, "shape__fill");
-    this.arcs = el("g", { "clip-path": "url(#shape-clip)" }, "arcs");
+    const arcs = el("g", { "clip-path": "url(#shape-clip)" }, "arcs");
+    this.arc = el("path", {}, "arc");
+    arcs.append(this.arc);
     this.outline = el("path", {}, "shape__outline");
     this.ticks = el("path", {}, "ticks");
     this.tether = el("g", {}, "tether");
     this.tetherLine = el("line", {}, "tether__line");
     this.tetherEnd = el("circle", { r: 7 }, "tether__end");
     this.tether.append(this.tetherLine, this.tetherEnd);
-    this.leaders = el("g", {}, "leaders");
-    this.labels = el("g", { "aria-hidden": "true" }, "labels");
     this.handles = el("g", {}, "handles");
+    // Drawn over the handles, so it is never hidden; screen readers get the
+    // same value from each point's name instead.
+    this.readout = el("g", { "aria-hidden": "true" }, "readout");
+    this.readoutBg = el("rect", {}, "readout__bg");
+    this.readoutName = el("text", { dy: "0.36em", "text-anchor": "start" }, "readout__name");
+    this.readoutValue = el("text", { dy: "0.36em", "text-anchor": "end" }, "readout__value");
+    this.readout.append(this.readoutBg, this.readoutName, this.readoutValue);
 
-    this.boardGrid = grid;
     this.svg.append(
       defs,
       this.board,
-      grid,
+      this.boardGrid,
       this.fill,
-      this.arcs,
+      arcs,
       this.outline,
       this.ticks,
       this.tether,
-      this.leaders,
-      this.labels,
       this.handles,
+      this.readout,
     );
     this.layout(480);
   }
@@ -187,11 +206,19 @@ export class Layers {
       rect.setAttribute("rx", f(18 * k));
     }
     this.gridDot.setAttribute("r", f(1.25 * k));
-    this.charWidths = null;
+    if (this.count) this.sizeHandles(this.count);
   }
 
   handle(id: string): SVGGElement | undefined {
     return this.handleViews.get(id)?.g;
+  }
+
+  /** Makes `id` the shape's one Tab stop (the rest are reached with [ and ]). */
+  setTabStop(id: string): void {
+    if (id === this.tabStop || !this.handleViews.has(id)) return;
+    if (this.tabStop) this.handleViews.get(this.tabStop)?.g.setAttribute("tabindex", "-1");
+    this.tabStop = id;
+    this.handleViews.get(id)!.g.setAttribute("tabindex", "0");
   }
 
   /** The vertex whose handle is nearest `p`, if within reach of a fingertip. */
@@ -217,86 +244,33 @@ export class Layers {
     this.clipPath.setAttribute("d", path);
     this.outline.setAttribute("d", path);
 
-    const px = vertices.map((v) => ({ x: v.x * this.pxPerUnit, y: v.y * this.pxPerUnit }));
-    const arcRadii = px.map((_, i) => {
-      const r = arcRadius(px, i, this.compact ? ARC_MAX_COMPACT : ARC_MAX);
-      return r >= ARC_MIN ? r : 0;
-    });
-
-    this.drawCorners(state, arcRadii);
+    if (vertices.length !== this.count) this.sizeHandles(vertices.length);
     this.drawTicks(state.exact ? vertices : [], k);
     this.drawTether(state.tether, k);
-    this.drawLabels(state, px, arcRadii, k);
     this.drawHandles(state, k);
+    this.drawReadout(state, k);
   }
 
-  // ------------------------------------------------------------ corners
-
-  private drawCorners(state: DrawState, arcRadiiPx: number[]): void {
-    const { vertices, angles } = state;
-    const seen = new Set<string>();
-    const n = vertices.length;
-    vertices.forEach((v, i) => {
-      seen.add(v.id);
-      let view = this.cornerViews.get(v.id);
-      if (!view) {
-        view = { arc: el("path", {}, "arc") };
-        this.cornerViews.set(v.id, view);
-        this.arcs.append(view.arc);
-      }
-      const r = arcRadiiPx[i]! / this.pxPerUnit;
-      const arc = view.arc;
-      arc.classList.toggle("is-leaving", state.leaving.has(v.id));
-      arc.classList.toggle("is-linked", v.id === (state.active ?? state.selected));
-      if (r <= 0) {
-        arc.setAttribute("d", "");
-        return;
-      }
-      const u1 = normalize(sub(vertices[(i - 1 + n) % n]!, v));
-      const u2 = normalize(sub(vertices[(i + 1) % n]!, v));
-      const a = { x: v.x + u1.x * r, y: v.y + u1.y * r };
-      const b = { x: v.x + u2.x * r, y: v.y + u2.y * r };
-      const angle = angles[i]!;
-      if (isRightAngle(angle)) {
-        // The textbook square for a right angle.
-        const s = r * 0.7;
-        const p1 = { x: v.x + u1.x * s, y: v.y + u1.y * s };
-        const p2 = { x: v.x + u2.x * s, y: v.y + u2.y * s };
-        const p3 = { x: p1.x + u2.x * s, y: p1.y + u2.y * s };
-        arc.setAttribute("d", `M${f(v.x)} ${f(v.y)}L${f(p1.x)} ${f(p1.y)}L${f(p3.x)} ${f(p3.y)}L${f(p2.x)} ${f(p2.y)}Z`);
-        arc.classList.add("is-right");
-      } else {
-        const large = angle > 180 ? 1 : 0;
-        arc.setAttribute(
-          "d",
-          `M${f(v.x)} ${f(v.y)}L${f(a.x)} ${f(a.y)}A${f(r)} ${f(r)} 0 ${large} 0 ${f(b.x)} ${f(b.y)}Z`,
-        );
-        arc.classList.remove("is-right");
-      }
-    });
-    for (const [id, view] of this.cornerViews) {
-      if (!seen.has(id)) {
-        view.arc.remove();
-        this.cornerViews.delete(id);
-      }
-    }
-  }
+  // ------------------------------------------------------------ marks
 
   /** One tick across the middle of every side: the mark for "all sides equal". */
   private drawTicks(vertices: readonly Vertex[], k: number): void {
     const n = vertices.length;
+    const roomy = n > 0 && distance(vertices[0]!, vertices[1 % n]!) * this.pxPerUnit >= TICK_MIN_SIDE;
     let d = "";
-    for (let i = 0; i < n; i++) {
-      const a = vertices[i]!;
-      const b = vertices[(i + 1) % n]!;
-      const m = midpoint(a, b);
-      const t = normalize(sub(b, a));
-      const nx = -t.y * TICK_HALF * k;
-      const ny = t.x * TICK_HALF * k;
-      d += `M${f(m.x - nx)} ${f(m.y - ny)}L${f(m.x + nx)} ${f(m.y + ny)}`;
+    if (roomy) {
+      for (let i = 0; i < n; i++) {
+        const a = vertices[i]!;
+        const b = vertices[(i + 1) % n]!;
+        const m = midpoint(a, b);
+        const t = normalize(sub(b, a));
+        const nx = -t.y * TICK_HALF * k;
+        const ny = t.x * TICK_HALF * k;
+        d += `M${f(m.x - nx)} ${f(m.y - ny)}L${f(m.x + nx)} ${f(m.y + ny)}`;
+      }
     }
     this.ticks.setAttribute("d", d);
-    this.ticks.classList.toggle("is-shown", n > 0);
+    this.ticks.classList.toggle("is-shown", roomy);
   }
 
   private drawTether(tether: DrawState["tether"], k: number): void {
@@ -312,96 +286,113 @@ export class Layers {
     this.tetherEnd.setAttribute("r", f(7 * k));
   }
 
-  // ------------------------------------------------------------ labels
+  // ------------------------------------------------------------ readout
 
-  private measure(): { digit: number; dot: number; degree: number } {
-    if (this.charWidths) return this.charWidths;
-    const fallback = { digit: 8.1, dot: 3.9, degree: 5.6 };
-    let widths = fallback;
-    // Measured in the label group's own units, which are screen pixels once scaled.
-    const probe = el("text", { visibility: "hidden" }, "chip__text");
-    this.labels.append(probe);
-    try {
-      const width = (s: string) => {
-        probe.textContent = s;
-        return probe.getComputedTextLength();
-      };
-      const digit = width("0000000000") / 10;
-      if (digit > 0) widths = { digit, dot: width(".") || fallback.dot, degree: width("°") || fallback.degree };
-    } catch {
-      /* text measurement unavailable: estimates will do */
-    } finally {
-      probe.remove();
+  /**
+   * The one angle on show: a mark in the corner (an arc, or the square of a
+   * right angle) and the value, large, just outside it. Hidden, it keeps its
+   * last place so it can fade out where it was.
+   */
+  private drawReadout(state: DrawState, k: number): void {
+    const r = state.readout;
+    const i = r ? state.vertices.findIndex((v) => v.id === r.id) : -1;
+    const shown = i >= 0;
+    this.readout.classList.toggle("is-shown", shown);
+    this.arc.classList.toggle("is-shown", shown);
+    if (!r || !shown) return;
+
+    const { vertices, angles } = state;
+    const v = vertices[i]!;
+    const angle = angles[i]!;
+    const n = vertices.length;
+    const t = this.compact ? READOUT_COMPACT : READOUT;
+    const arcPx = this.compact ? ARC_RADIUS_COMPACT : ARC_RADIUS;
+
+    // The corner mark.
+    const ar = arcPx * k;
+    const u1 = normalize(sub(vertices[(i - 1 + n) % n]!, v));
+    const u2 = normalize(sub(vertices[(i + 1) % n]!, v));
+    const right = isRightAngle(angle);
+    this.arc.classList.toggle("is-right", right);
+    if (right) {
+      const s = ar * 0.62;
+      const p1 = { x: v.x + u1.x * s, y: v.y + u1.y * s };
+      const p2 = { x: v.x + u2.x * s, y: v.y + u2.y * s };
+      const p3 = { x: p1.x + u2.x * s, y: p1.y + u2.y * s };
+      this.arc.setAttribute(
+        "d",
+        `M${f(v.x)} ${f(v.y)}L${f(p1.x)} ${f(p1.y)}L${f(p3.x)} ${f(p3.y)}L${f(p2.x)} ${f(p2.y)}Z`,
+      );
+    } else {
+      const a = { x: v.x + u1.x * ar, y: v.y + u1.y * ar };
+      const b = { x: v.x + u2.x * ar, y: v.y + u2.y * ar };
+      const large = angle > 180 ? 1 : 0;
+      this.arc.setAttribute(
+        "d",
+        `M${f(v.x)} ${f(v.y)}L${f(a.x)} ${f(a.y)}A${f(ar)} ${f(ar)} 0 ${large} 0 ${f(b.x)} ${f(b.y)}Z`,
+      );
     }
-    this.charWidths = widths;
-    return widths;
-  }
 
-  private labelSize(text: string): LabelSize {
-    const w = this.measure();
-    let width = 0;
-    for (const ch of text) width += ch === "." ? w.dot : ch === "°" ? w.degree : w.digit;
-    return this.compact ? { width: width + 10, height: 20 } : { width: width + 12, height: 22 };
-  }
+    // The value, measured as drawn so the box always fits it.
+    const value = formatAngle(angle, state.exact);
+    if (this.readoutName.textContent !== v.id) this.readoutName.textContent = v.id;
+    if (this.readoutValue.textContent !== value) this.readoutValue.textContent = value;
+    const nameW = this.textWidth(this.readoutName, [...v.id].length * 0.62 * t.name);
+    const valueW = this.textWidth(this.readoutValue, value.length * 0.6 * t.value);
+    const size = { width: t.pad * 2 + nameW + t.gap + valueW, height: t.height };
 
-  private drawLabels(state: DrawState, px: Point[], arcRadii: number[], k: number): void {
-    const { vertices, angles, exact } = state;
-    const texts = angles.map((a) => formatAngle(a, exact));
-    const sizes = texts.map((t) => this.labelSize(t));
+    const px = vertices.map((p) => ({ x: p.x * this.pxPerUnit, y: p.y * this.pxPerUnit }));
     const viewPx = this.viewHalf * this.pxPerUnit;
-    const placements = placeAngleLabels(px, angles, sizes, {
-      handleRadius: HANDLE_RADIUS,
-      arcRadii: arcRadii.map((r) => r || HANDLE_RADIUS),
+    const c = placeReadout(px, i, size, {
+      // Clear of the handle, and of most of the corner mark so it stays visible.
+      clearance: Math.max(this.handleR + 8, arcPx * 0.55),
       bounds: { minX: -viewPx, minY: -viewPx, maxX: viewPx, maxY: viewPx },
+      touch: r.touch,
     });
+    this.readout.setAttribute("transform", `translate(${f(c.x * k)} ${f(c.y * k)}) scale(${k})`);
+    this.readoutBg.setAttribute("x", f(-size.width / 2));
+    this.readoutBg.setAttribute("y", f(-size.height / 2));
+    this.readoutBg.setAttribute("width", f(size.width));
+    this.readoutBg.setAttribute("height", f(size.height));
+    this.readoutBg.setAttribute("rx", f(size.height / 2));
+    this.readoutName.setAttribute("x", f(-size.width / 2 + t.pad));
+    this.readoutValue.setAttribute("x", f(size.width / 2 - t.pad));
+  }
 
-    const seen = new Set<string>();
-    vertices.forEach((v, i) => {
-      seen.add(v.id);
-      let view = this.labelViews.get(v.id);
-      if (!view) {
-        const g = el("g", {}, "chip");
-        const rect = el("rect", {}, "chip__bg");
-        const text = el("text", { "text-anchor": "middle", dy: "0.35em" }, "chip__text");
-        g.append(rect, text);
-        const leader = el("line", {}, "leader");
-        this.labels.append(g);
-        this.leaders.append(leader);
-        view = { g, rect, text, leader };
-        this.labelViews.set(v.id, view);
-      }
-      const p = placements[i]!;
-      const size = sizes[i]!;
-      if (view.text.textContent !== texts[i]) view.text.textContent = texts[i]!;
-      view.g.setAttribute("transform", `translate(${f(p.x * k)} ${f(p.y * k)}) scale(${k})`);
-      view.rect.setAttribute("x", f(-size.width / 2));
-      view.rect.setAttribute("y", f(-size.height / 2));
-      view.rect.setAttribute("width", f(size.width));
-      view.rect.setAttribute("height", f(size.height));
-      view.rect.setAttribute("rx", f(size.height / 2));
-      view.g.classList.toggle("is-leaving", state.leaving.has(v.id));
-      view.g.classList.toggle("is-linked", v.id === (state.active ?? state.selected));
-      view.g.classList.toggle("is-outside", p.outside);
-      if (p.leader) {
-        view.leader.setAttribute("x1", f(p.leader.x1 * k));
-        view.leader.setAttribute("y1", f(p.leader.y1 * k));
-        view.leader.setAttribute("x2", f(p.leader.x2 * k));
-        view.leader.setAttribute("y2", f(p.leader.y2 * k));
-        view.leader.classList.add("is-shown");
-      } else {
-        view.leader.classList.remove("is-shown");
-      }
-    });
-    for (const [id, view] of this.labelViews) {
-      if (!seen.has(id)) {
-        view.g.remove();
-        view.leader.remove();
-        this.labelViews.delete(id);
-      }
+  private textWidth(text: SVGTextElement, estimate: number): number {
+    try {
+      const w = text.getComputedTextLength();
+      return w > 0 ? w : estimate;
+    } catch {
+      return estimate; // no layout (tests): an estimate will do
     }
   }
 
   // ------------------------------------------------------------ handles
+
+  /**
+   * Handles as big as the spacing allows: full size up to about ten points,
+   * then smaller as the neighbor clearance shrinks, so they never pile up.
+   * Letters show only while there is room for them.
+   */
+  private sizeHandles(n: number): void {
+    this.count = n;
+    const room = clearancesFor(n, this.pxPerUnit).neighbor / 2 - 2;
+    const r = Math.round(Math.min(HANDLE_MAX, Math.max(HANDLE_MIN, room)) * 2) / 2;
+    this.svg.classList.toggle("has-letters", r >= LETTER_MIN_RADIUS);
+    this.svg.classList.toggle("is-dense", r < 7);
+    if (r === this.handleR) return;
+    this.handleR = r;
+    for (const view of this.handleViews.values()) this.sizeHandle(view);
+  }
+
+  private sizeHandle(view: HandleView): void {
+    const r = this.handleR;
+    view.circles.dot.setAttribute("r", f(r));
+    view.circles.ring.setAttribute("r", f(r + Math.max(3, r * 0.42)));
+    view.circles.focus.setAttribute("r", f(r + Math.max(5, r * 0.75)));
+    view.circles.hit.setAttribute("r", f(Math.max(r, HIT_RADIUS)));
+  }
 
   private drawHandles(state: DrawState, k: number): void {
     const { vertices } = state;
@@ -416,7 +407,7 @@ export class Layers {
         view.g.setAttribute("aria-pressed", String(selected));
       }
       view.g.classList.toggle("is-active", state.active === v.id);
-      view.g.classList.toggle("is-doomed", state.doomed === v.id);
+      view.g.classList.toggle("is-doomed", state.doomed.has(v.id));
       view.g.classList.toggle("is-leaving", state.leaving.has(v.id));
       view.g.classList.toggle("is-entering", state.entering.has(v.id));
     }
@@ -424,11 +415,12 @@ export class Layers {
       if (!seen.has(id)) {
         view.g.remove();
         this.handleViews.delete(id);
+        if (this.tabStop === id) this.tabStop = null;
       }
     }
-    // Keep document order (and so Tab order) the same as the polygon's. Only
-    // out-of-place handles move, since moving an element drops its focus.
-    const order = vertices.map((v) => v.id).join("");
+    // Keep document order the same as the polygon's. Only out-of-place handles
+    // move, since moving an element drops its focus.
+    const order = vertices.map((v) => v.id).join("|");
     if (order !== this.handleOrder) {
       this.handleOrder = order;
       const focused = document.activeElement;
@@ -441,21 +433,26 @@ export class Layers {
         focused.focus({ preventScroll: true });
       }
     }
+    if ((!this.tabStop || !this.handleViews.has(this.tabStop)) && vertices.length) {
+      this.setTabStop(vertices[0]!.id);
+    }
   }
 
   private createHandle(id: string): HandleView {
-    const g = el("g", { "data-id": id, tabindex: 0, role: "button", "aria-pressed": "false" }, "handle");
+    const g = el("g", { "data-id": id, tabindex: -1, role: "button", "aria-pressed": "false" }, "handle");
     const letter = el("text", { "text-anchor": "middle", dy: "0.36em", "aria-hidden": "true" }, "handle__letter");
     letter.textContent = id;
+    const circles = {
+      hit: el("circle", {}, "handle__hit"),
+      focus: el("circle", {}, "handle__focus"),
+      ring: el("circle", {}, "handle__ring"),
+      dot: el("circle", {}, "handle__dot"),
+    };
     const body = el("g", {}, "handle__body");
-    body.append(el("circle", { r: HANDLE_RADIUS }, "handle__dot"), letter);
-    g.append(
-      el("circle", { r: HIT_RADIUS }, "handle__hit"),
-      el("circle", { r: HANDLE_RADIUS + 9 }, "handle__focus"),
-      el("circle", { r: HANDLE_RADIUS + 5 }, "handle__ring"),
-      body,
-    );
-    const view = { g, letter };
+    body.append(circles.dot, letter);
+    g.append(circles.hit, circles.focus, circles.ring, body);
+    const view = { g, letter, circles };
+    this.sizeHandle(view);
     this.handleViews.set(id, view);
     this.handles.append(g);
     return view;
@@ -465,22 +462,12 @@ export class Layers {
   relabel(from: string, to: string): void {
     const view = this.handleViews.get(from);
     if (!view || from === to) return;
-    // A leaving point may still hold the letter; its views go now.
+    // A leaving point may still hold the letter; its handle goes now.
     this.handleViews.get(to)?.g.remove();
-    const stale = this.labelViews.get(to);
-    stale?.g.remove();
-    stale?.leader.remove();
-    this.cornerViews.get(to)?.arc.remove();
     this.handleViews.delete(from);
     view.g.setAttribute("data-id", to);
     view.letter.textContent = to;
     this.handleViews.set(to, view);
-    for (const map of [this.labelViews, this.cornerViews] as Map<string, unknown>[]) {
-      const item = map.get(from);
-      if (item) {
-        map.delete(from);
-        map.set(to, item);
-      }
-    }
+    if (this.tabStop === from) this.tabStop = to;
   }
 }

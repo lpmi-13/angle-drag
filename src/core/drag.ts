@@ -1,14 +1,19 @@
 import {
   clampToBounds,
+  clearancesFor,
   distance,
   evaluatePolygon,
+  evaluateVertex,
   type Point,
   type ValidityContext,
 } from "./geometry";
 
-/** Longest step, in screen pixels, between validity checks along a drag. */
+/**
+ * Longest step, in screen pixels, between validity checks along a drag; shorter
+ * when the clearances are (shapes with many points), so no step can skip one.
+ */
 const WALK_STEP_PX = 4;
-/** Step used while sliding along a boundary. */
+/** Step used while sliding along a boundary (no longer than the walk step). */
 const SLIDE_STEP_PX = 2;
 /** A drag event may slide at most this many steps along a boundary. */
 const MAX_SLIDE_STEPS = 120;
@@ -54,18 +59,23 @@ export function constrainMove(
 ): MoveResult {
   const s = ctx.pxPerUnit;
   const trial = pts.slice();
+  // Only this vertex moves, so only the checks that involve it can change.
   const valid = (p: Point): boolean => {
     trial[index] = p;
-    const e = evaluatePolygon(trial, ctx);
+    const e = evaluateVertex(trial, index, ctx);
     return e.ok && e.margin >= floor;
   };
+  const clear = clearancesFor(pts.length, s);
+  const tightest = pts.length === 3 ? clear.turn : Math.min(clear.edge, clear.neighbor / 2);
+  const walkPx = Math.min(WALK_STEP_PX, Math.max(0.5, tightest));
+  const slidePx = Math.min(SLIDE_STEP_PX, walkPx);
 
   const start = pts[index]!;
   const goal = clampToBounds(target, ctx.bounds);
   const clamped = goal.x !== target.x || goal.y !== target.y;
 
   // 1. Walk straight toward the goal.
-  const steps = Math.max(1, Math.ceil((distance(start, goal) * s) / WALK_STEP_PX));
+  const steps = Math.max(1, Math.ceil((distance(start, goal) * s) / walkPx));
   let current = start;
   let blocked = false;
   for (let k = 1; k <= steps; k++) {
@@ -92,7 +102,7 @@ export function constrainMove(
     for (let k = 0; k < MAX_SLIDE_STEPS; k++) {
       const remainingPx = distance(current, goal) * s;
       if (remainingPx < 0.25) break;
-      const stepUnits = Math.min(SLIDE_STEP_PX, remainingPx) / s;
+      const stepUnits = Math.min(slidePx, remainingPx) / s;
       const base = Math.atan2(goal.y - current.y, goal.x - current.x);
       const before = distance(current, goal);
       let next: Point | null = null;

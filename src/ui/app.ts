@@ -1,22 +1,34 @@
 import { announce } from "../announce";
-import { formatAngle, spokenAngle } from "../core/format";
+import { listIds, spokenAngle } from "../core/format";
 import { angleSum } from "../core/geometry";
-import { MAX_POINTS, MIN_POINTS } from "../core/regularPolygon";
+import {
+  HALVE_FROM,
+  MAX_POINTS,
+  MIN_POINTS,
+  canDoubleCount,
+  canHalveCount,
+  halvedCount,
+} from "../core/regularPolygon";
 import { loadPreferences, savePreferences, type Preferences } from "../preferences";
 import { h } from "./dom";
 import { Menu } from "./menu";
-import { PolygonBoard, type BoardEvent, type FrameInfo } from "./polygon";
+import { PolygonBoard, type BoardEvent, type Preview } from "./polygon";
 
 const HELP_ID = "board-help";
 
-interface AngleRow {
-  li: HTMLLIElement;
-  value: HTMLSpanElement;
-}
+const MAX_MESSAGE = `The shape can have at most ${MAX_POINTS} points.`;
+const MIN_MESSAGE = `A shape needs at least ${MIN_POINTS} points.`;
+const HALVE_MESSAGE = `Halve needs at least ${HALVE_FROM} points.`;
+const doubleLimit = (n: number) =>
+  `Doubling ${n} points would make ${n * 2}, and the shape can have at most ${MAX_POINTS}.`;
+
+/** Thousands separated, so a hundred points' 17,640° reads at a glance. */
+const degrees = (n: number) => n.toLocaleString("en-US");
 
 /**
  * The one screen: the point count and a status line up top, the board in the
- * middle, every angle listed beside or below it, and the controls underneath.
+ * middle, and the controls underneath. A point's angle shows on the board when
+ * it is pressed.
  */
 export class App {
   private root: HTMLElement;
@@ -25,15 +37,22 @@ export class App {
   private board!: PolygonBoard;
   private countValue!: HTMLElement;
   private status!: HTMLElement;
-  private angleList!: HTMLOListElement;
-  private rows = new Map<string, AngleRow>();
   private addBtn!: HTMLButtonElement;
   private removeBtn!: HTMLButtonElement;
+  private halveBtn!: HTMLButtonElement;
+  private doubleBtn!: HTMLButtonElement;
   private resetBtn!: HTMLButtonElement;
   private removeHint!: HTMLElement;
-  private previewing = new Set<string>();
+  private halveHint!: HTMLElement;
+  private doubleHint!: HTMLElement;
+  /** Hover and focus on the buttons that take points, latest last. */
+  private previewing = new Map<string, Exclude<Preview, null>>();
   private shownCount = 3;
+  /** How far the learner has got: the status hint moves on with them. */
+  private seenAngle = false;
   private movedOnce = false;
+  /** The point the keyboard is on, for a hint in the status line. */
+  private keyboardPoint: string | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -47,7 +66,16 @@ export class App {
     this.board = new PolygonBoard({
       helpId: HELP_ID,
       reducedMotion: this.prefs.reducedMotion,
-      onFrame: (info) => this.renderAngles(info),
+      onKeyboardFocus: (id) => {
+        if (id === this.keyboardPoint) return;
+        this.keyboardPoint = id;
+        this.renderStatus();
+      },
+      onReadout: () => {
+        if (this.seenAngle) return;
+        this.seenAngle = true;
+        this.renderStatus();
+      },
       onCount: (n) => this.renderCount(n),
       onStatus: () => this.renderControls(),
       onFirstMove: () => {
@@ -59,23 +87,22 @@ export class App {
 
     this.countValue = h("span", { class: "count__value", text: String(this.board.count) });
     this.status = h("p", { class: "status" });
-    this.angleList = h("ol", { class: "angles", attrs: { "aria-label": "Interior angles" } });
 
-    this.removeBtn = this.countButton("−", "Remove", () => this.board.remove());
-    this.addBtn = this.countButton("+", "Add", () => this.board.add());
+    this.removeBtn = this.countButton("−", "Remove", " point", () => this.board.remove());
+    this.addBtn = this.countButton("+", "Add", " point", () => this.board.add());
+    this.halveBtn = this.countButton("÷2", "Halve", " points", () => this.board.halve());
+    this.doubleBtn = this.countButton("×2", "Double", " points", () => this.board.double());
     this.resetBtn = h("button", {
       class: "btn btn--quiet",
       type: "button",
       text: "Reset to triangle",
       on: { click: () => this.onReset() },
     }) as HTMLButtonElement;
-    this.removeHint = h("span", { class: "sr-only", attrs: { id: "remove-hint" } });
-    this.removeBtn.setAttribute("aria-describedby", "remove-hint");
-    for (const ev of ["pointerenter", "focus"] as const) {
-      this.removeBtn.addEventListener(ev, () => this.setPreview(ev, true));
-    }
-    this.removeBtn.addEventListener("pointerleave", () => this.setPreview("pointerenter", false));
-    this.removeBtn.addEventListener("blur", () => this.setPreview("focus", false));
+    this.removeHint = this.describe(this.removeBtn, "remove-hint");
+    this.halveHint = this.describe(this.halveBtn, "halve-hint");
+    this.doubleHint = this.describe(this.doubleBtn, "double-hint");
+    this.bindPreview(this.removeBtn, "remove");
+    this.bindPreview(this.halveBtn, "halve");
 
     const screen = h("main", { class: "screen", attrs: { id: "main" } }, [
       h("header", { class: "top" }, [
@@ -85,18 +112,22 @@ export class App {
       ]),
       h("div", { class: "workspace" }, [
         h("div", { class: "stage" }, [this.board.el]),
-        this.angleList,
         h("div", { class: "controls" }, [
-          h("div", { class: "controls__count" }, [this.removeBtn, this.addBtn]),
+          // Fewer on the left, more on the right; one point, then twice or half as many.
+          h("div", { class: "controls__count" }, [this.removeBtn, this.addBtn, this.halveBtn, this.doubleBtn]),
           this.resetBtn,
           this.removeHint,
+          this.halveHint,
+          this.doubleHint,
         ]),
       ]),
       h("p", {
         class: "sr-only",
         attrs: { id: HELP_ID },
         text:
-          "Drag a point, or focus it and use the arrow keys, to move it. Hold Shift to move further. " +
+          "Each point's name gives its angle; pressing a point shows the angle on the board for a few seconds. " +
+          "Drag a point, or use the arrow keys, to move it; hold Shift to move further. " +
+          "Press ] for the next point and [ for the previous one. " +
           "Press Enter to select a point for Remove point, or Delete to remove it straight away.",
       }),
     ]);
@@ -110,11 +141,15 @@ export class App {
 
   // ------------------------------------------------------------ rendering
 
-  private countButton(icon: string, verb: string, action: () => void): HTMLButtonElement {
+  private countButton(icon: string, verb: string, noun: string, action: () => void): HTMLButtonElement {
     const btn = h("button", { class: "btn btn--count", type: "button" }, [
-      h("span", { class: "btn__icon", text: icon, attrs: { "aria-hidden": "true" } }),
-      // "point" may be hidden on the narrowest screens, but is always in the name.
-      h("span", {}, [verb, h("span", { class: "btn__noun", text: " point" })]),
+      h("span", {
+        class: icon.length > 1 ? "btn__icon btn__icon--factor" : "btn__icon",
+        text: icon,
+        attrs: { "aria-hidden": "true" },
+      }),
+      // The noun may be hidden on the narrowest screens, but is always in the name.
+      h("span", {}, [verb, h("span", { class: "btn__noun", text: noun })]),
     ]) as HTMLButtonElement;
     btn.addEventListener("click", () => {
       if (btn.getAttribute("aria-disabled") === "true") {
@@ -124,6 +159,30 @@ export class App {
       action();
     });
     return btn;
+  }
+
+  /** A screen-reader description for a button, kept up to date by renderControls. */
+  private describe(btn: HTMLButtonElement, id: string): HTMLElement {
+    btn.setAttribute("aria-describedby", id);
+    return h("span", { class: "sr-only", attrs: { id } });
+  }
+
+  /** While a button that takes points is hovered or focused, mark those points on the board. */
+  private bindPreview(btn: HTMLButtonElement, which: Exclude<Preview, null>): void {
+    const set = (source: string, on: boolean) => {
+      const key = `${which}:${source}`;
+      this.previewing.delete(key);
+      if (on) this.previewing.set(key, which);
+      this.board.preview(this.activePreview());
+    };
+    btn.addEventListener("pointerenter", () => set("pointer", true));
+    btn.addEventListener("pointerleave", () => set("pointer", false));
+    btn.addEventListener("focus", () => set("focus", true));
+    btn.addEventListener("blur", () => set("focus", false));
+  }
+
+  private activePreview(): Preview {
+    return [...this.previewing.values()].pop() ?? null;
   }
 
   private brandMark(): SVGSVGElement {
@@ -152,69 +211,61 @@ export class App {
     this.renderStatus();
   }
 
-  /** Before the first drag, a hint; after it, the total that never changes as angles do. */
+  /**
+   * A hint that moves on with the learner (press a point, then drag one), then
+   * the total that never changes as the angles do. While the keyboard is on a
+   * point, the keys that work there.
+   */
   private renderStatus(): void {
-    if (!this.movedOnce) {
-      this.status.textContent = "Drag a point to change the angles.";
-      return;
-    }
-    this.status.replaceChildren(
-      "The angles add up to ",
-      h("strong", { class: "status__sum", text: `${angleSum(this.shownCount)}°` }),
-      ".",
-    );
-  }
-
-  private renderAngles(info: FrameInfo): void {
-    const seen = new Set<string>();
-    info.vertices.forEach((v, i) => {
-      seen.add(v.id);
-      let row = this.rows.get(v.id);
-      if (!row) {
-        const value = h("span", { class: "angles__value" });
-        const li = h("li", { class: "angles__item" }, [h("span", { class: "angles__id", text: v.id }), value]);
-        row = { li, value };
-        this.rows.set(v.id, row);
-      }
-      const text = formatAngle(info.angles[i]!, info.exact);
-      if (row.value.textContent !== text) row.value.textContent = text;
-      row.li.classList.toggle("is-linked", v.id === info.highlighted);
-    });
-    for (const [id, row] of this.rows) {
-      if (!seen.has(id)) {
-        row.li.remove();
-        this.rows.delete(id);
-      }
-    }
-    // Keep the list in the shape's order.
-    const order = info.vertices.map((v) => v.id).join("");
-    if (this.angleList.dataset.order !== order) {
-      this.angleList.dataset.order = order;
-      this.angleList.replaceChildren(...info.vertices.map((v) => this.rows.get(v.id)!.li));
+    const kbd = (text: string) => h("kbd", { class: "key", text });
+    if (this.keyboardPoint) {
+      this.status.replaceChildren(
+        "Arrow keys move ",
+        h("strong", { class: "status__sum", text: this.keyboardPoint }),
+        ". ",
+        kbd("["),
+        " ",
+        kbd("]"),
+        " change point.",
+      );
+    } else if (this.movedOnce) {
+      this.status.replaceChildren(
+        "The angles add up to ",
+        h("strong", { class: "status__sum", text: `${degrees(angleSum(this.shownCount))}°` }),
+        ".",
+      );
+    } else {
+      this.status.textContent = this.seenAngle
+        ? "Drag a point to change its angle."
+        : "Press a point to see its angle.";
     }
   }
 
   private renderControls(): void {
     const b = this.board;
+    const n = b.count;
     this.setDisabled(this.addBtn, !b.canAdd());
     this.setDisabled(this.removeBtn, !b.canRemove());
+    this.setDisabled(this.halveBtn, !b.canHalve());
+    this.setDisabled(this.doubleBtn, !b.canDouble());
     this.setDisabled(this.resetBtn, b.isPristine);
-    const candidate = b.count > MIN_POINTS ? b.removalCandidate() : null;
+    const candidate = n > MIN_POINTS ? b.removalCandidate() : null;
     this.removeHint.textContent = candidate
       ? `Removes point ${candidate}${b.selectedId === candidate ? ", the selected point" : ", the newest point"}.`
-      : "A shape needs at least 3 points.";
-    this.board.previewRemoval(this.previewing.size > 0);
+      : MIN_MESSAGE;
+    const going = canHalveCount(n) ? b.halvingCandidates() : [];
+    this.halveHint.textContent = going.length
+      ? `Removes points ${listIds(going)}, leaving ${halvedCount(n)}.`
+      : HALVE_MESSAGE;
+    this.doubleHint.textContent = canDoubleCount(n)
+      ? `Adds a point in the middle of every side, making ${n * 2}.`
+      : doubleLimit(n);
+    this.board.preview(this.activePreview());
   }
 
   private setDisabled(btn: HTMLButtonElement, disabled: boolean): void {
     // aria-disabled keeps the button focusable, so focus is never dropped.
     btn.setAttribute("aria-disabled", String(disabled));
-  }
-
-  private setPreview(source: string, on: boolean): void {
-    if (on) this.previewing.add(source);
-    else this.previewing.delete(source);
-    this.board.previewRemoval(this.previewing.size > 0);
   }
 
   // ------------------------------------------------------------ actions
@@ -229,8 +280,10 @@ export class App {
 
   private explainDisabled(btn: HTMLButtonElement): void {
     if (this.board.busy) return; // a transition is finishing; it re-enables shortly
-    if (btn === this.addBtn) announce(`The shape can have at most ${MAX_POINTS} points.`);
-    else announce(`A shape needs at least ${MIN_POINTS} points.`);
+    if (btn === this.addBtn) announce(MAX_MESSAGE);
+    else if (btn === this.removeBtn) announce(MIN_MESSAGE);
+    else if (btn === this.halveBtn) announce(HALVE_MESSAGE);
+    else if (btn === this.doubleBtn) announce(doubleLimit(this.board.count));
   }
 
   // ------------------------------------------------------------ announcements
@@ -253,15 +306,17 @@ export class App {
         announce(e.id ? `Point ${e.id} selected. Remove point will remove it.` : "No point selected.");
         break;
       case "minimum":
-        announce(`A shape needs at least ${MIN_POINTS} points.`);
+        announce(MIN_MESSAGE);
         break;
       case "added":
       case "removed":
+      case "doubled":
+      case "halved":
       case "reset": {
         const n = b.count;
         const each = spokenAngle(angleSum(n) / n, true);
         const lead = e.kind === "reset" ? "Back to the starting triangle. " : "";
-        announce(`${lead}${n} points. Each angle is ${each}, ${angleSum(n)} degrees in total.`);
+        announce(`${lead}${n} points. Each angle is ${each}, ${degrees(angleSum(n))} degrees in total.`);
         break;
       }
     }

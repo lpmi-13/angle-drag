@@ -1,6 +1,8 @@
 /**
  * Pure polygon geometry: vectors, area, angles, and the validity rules that
- * keep a dragged polygon strictly convex with visible clearances.
+ * keep a dragged polygon simple (no sides touching or crossing) with visible
+ * clearances. Corners may dent inward past 180°; a triangle, which cannot
+ * dent, stays clear of going flat.
  *
  * Coordinates are SVG viewBox units with y growing downward. A polygon whose
  * vertices run clockwise on screen has a positive signed area here, and that is
@@ -34,13 +36,20 @@ export const BOARD_BOUNDS: Bounds = {
 };
 
 /**
- * On-screen clearances, in CSS pixels. They are converted to viewBox units at
- * the board's current scale, so a stop feels the same on a phone and a desktop.
+ * Circumradius of the starting triangle, in viewBox units. Clearances for
+ * shapes with many points are measured against the regular shape of this size.
+ */
+export const REFERENCE_RADIUS = 400;
+
+/**
+ * On-screen clearances, in CSS pixels, for shapes with few points (see
+ * clearancesFor for many). They are converted to viewBox units at the board's
+ * current scale, so a stop feels the same on a phone and a desktop.
  */
 export const CLEARANCE_PX = {
   /** Neighboring points stay far enough apart to be grabbed separately. */
   neighbor: 28,
-  /** A corner stays this far from the line joining its two neighbors. */
+  /** A triangle's corner stays this far from the line joining the other two. */
   turn: 8,
   /** Edges that don't share a point stay this far apart. */
   edge: 8,
@@ -50,6 +59,62 @@ export const CLEARANCE_PX = {
    */
   area: 12,
 } as const;
+
+export interface Clearances {
+  neighbor: number;
+  turn: number;
+  edge: number;
+  area: number;
+}
+
+/** Measurements of the regular n-gon with circumradius 1. */
+export interface RegularMeasures {
+  side: number;
+  /** A corner's distance from the line through its two neighbors. */
+  turn: number;
+  /** The gap between the nearest two sides that share no point (Infinity for a triangle). */
+  edge: number;
+  /** The square root of the area. */
+  rootArea: number;
+}
+
+export function regularMeasures(n: number): RegularMeasures {
+  const v = (k: number) => ({ x: Math.cos((2 * Math.PI * k) / n), y: Math.sin((2 * Math.PI * k) / n) });
+  return {
+    side: 2 * Math.sin(Math.PI / n),
+    turn: 1 - Math.cos((2 * Math.PI) / n),
+    edge: n >= 4 ? segmentDistance(v(0), v(1), v(2), v(3)) : Infinity,
+    rootArea: Math.sqrt((n / 2) * Math.sin((2 * Math.PI) / n)),
+  };
+}
+
+const clearanceCache = new Map<string, Clearances>();
+
+/**
+ * The clearances for a shape with `n` points on a board drawn at `pxPerUnit`.
+ * Up to about ten points they are CLEARANCE_PX. Past that, the regular shape
+ * itself has shorter sides and flatter corners than those allow, so each rule
+ * eases to a share of what the regular shape at the starting size has: that
+ * shape stays comfortably valid, and a dragged point still stops well short of
+ * a flat corner, a neighbor or another side.
+ */
+export function clearancesFor(n: number, pxPerUnit: number): Clearances {
+  const key = `${n}:${pxPerUnit}`;
+  let c = clearanceCache.get(key);
+  if (!c) {
+    const m = regularMeasures(n);
+    const ref = REFERENCE_RADIUS * pxPerUnit;
+    c = {
+      neighbor: Math.min(CLEARANCE_PX.neighbor, 0.6 * m.side * ref),
+      turn: Math.min(CLEARANCE_PX.turn, 0.5 * m.turn * ref),
+      edge: Math.min(CLEARANCE_PX.edge, 0.5 * m.edge * ref),
+      area: CLEARANCE_PX.area,
+    };
+    if (clearanceCache.size > 400) clearanceCache.clear();
+    clearanceCache.set(key, c);
+  }
+  return c;
+}
 
 export interface ValidityContext {
   bounds: Bounds;
@@ -206,6 +271,11 @@ export function segmentsIntersect(a: Point, b: Point, c: Point, d: Point): boole
 
 export function segmentDistance(a: Point, b: Point, c: Point, d: Point): number {
   if (segmentsIntersect(a, b, c, d)) return 0;
+  return separatedDistance(a, b, c, d);
+}
+
+/** The gap between two segments already known not to touch. */
+function separatedDistance(a: Point, b: Point, c: Point, d: Point): number {
   return Math.min(
     pointSegmentDistance(a, c, d),
     pointSegmentDistance(b, c, d),
@@ -230,67 +300,130 @@ const FAIL: Evaluation = { ok: false, margin: -Infinity };
 
 /**
  * Checks a polygon against every drag rule. Hard rules (scale-free) decide
- * `ok`; clearance rules (in screen pixels) decide `margin`.
+ * `ok`; clearance rules (in screen pixels, see clearancesFor) decide `margin`.
  *
  * 1. Every vertex stays inside the drawing region.
- * 2. Neighboring vertices stay `CLEARANCE_PX.neighbor` apart.
- * 3. Every corner turns with the polygon's winding, at least `CLEARANCE_PX.turn`
- *    from the line through its neighbors — no flat or reflex corners.
- * 4. Edges that don't share a vertex never touch, and stay `CLEARANCE_PX.edge`
- *    apart.
- * 5. The signed area keeps its sign and stays above a small threshold.
+ * 2. Neighboring vertices stay `neighbor` apart.
+ * 3. Edges that don't share a vertex never touch, and stay `edge` apart. With
+ *    the area rule this keeps the polygon simple; corners may be reflex.
+ * 4. The signed area keeps its sign and stays above a small threshold.
+ * 5. A triangle's corners stay `turn` from the opposite side (a triangle has
+ *    no other way to stay clear of going flat).
  */
 export function evaluatePolygon(pts: readonly Point[], ctx: ValidityContext): Evaluation {
   const n = pts.length;
   if (n < 3) return FAIL;
   const s = ctx.pxPerUnit;
   const w = ctx.winding ?? 1;
-  const { bounds } = ctx;
-  const tol = 1e-6;
+  const clear = clearancesFor(n, s);
 
-  for (const p of pts) {
-    if (
-      !Number.isFinite(p.x) ||
-      !Number.isFinite(p.y) ||
-      p.x < bounds.minX - tol ||
-      p.x > bounds.maxX + tol ||
-      p.y < bounds.minY - tol ||
-      p.y > bounds.maxY + tol
-    ) {
-      return FAIL;
-    }
-  }
+  for (const p of pts) if (!insideBounds(p, ctx.bounds)) return FAIL;
 
   const area = signedArea(pts) * w;
   if (!(area > 0)) return FAIL;
-  let margin = Math.sqrt(area) * s - CLEARANCE_PX.area;
+  let margin = Math.sqrt(area) * s - clear.area;
 
   for (let i = 0; i < n; i++) {
-    const a = at(pts, i - 1);
-    const b = pts[i]!;
-    const c = at(pts, i + 1);
-    margin = Math.min(margin, distance(b, c) * s - CLEARANCE_PX.neighbor);
-    const turn = cross(sub(b, a), sub(c, b)) * w;
-    if (!(turn > 0)) return FAIL;
-    const span = distance(a, c);
-    if (span < 1e-12) return FAIL;
-    // |cross(b − a, c − b)| / |c − a| is b's distance from the line a–c.
-    margin = Math.min(margin, (turn / span) * s - CLEARANCE_PX.turn);
+    margin = Math.min(margin, distance(pts[i]!, at(pts, i + 1)) * s - clear.neighbor);
+    if (n === 3) {
+      const t = turnSlack(pts, i, w, s, clear);
+      if (t === null) return FAIL;
+      margin = Math.min(margin, t);
+    }
   }
 
   for (let i = 0; i < n; i++) {
     for (let j = i + 2; j < n; j++) {
       if (i === 0 && j === n - 1) continue; // these two share vertex 0
-      const a = pts[i]!;
-      const b = at(pts, i + 1);
-      const c = pts[j]!;
-      const d = at(pts, j + 1);
-      if (segmentsIntersect(a, b, c, d)) return FAIL;
-      margin = Math.min(margin, segmentDistance(a, b, c, d) * s - CLEARANCE_PX.edge);
+      const g = edgeSlack(pts, i, j, s, clear);
+      if (g === null) return FAIL;
+      margin = Math.min(margin, g);
     }
   }
 
   return { ok: true, margin };
+}
+
+/**
+ * The same checks as evaluatePolygon, limited to those that involve vertex `i`
+ * (and the area, which every point affects). If only vertex i has moved since
+ * the shape last passed with margin ≥ floor, every other check is unchanged,
+ * so the shape passes with margin ≥ floor exactly when this does — at O(n)
+ * cost instead of O(n²), which keeps dragging smooth with a hundred points.
+ */
+export function evaluateVertex(pts: readonly Point[], i: number, ctx: ValidityContext): Evaluation {
+  const n = pts.length;
+  if (n < 3) return FAIL;
+  const s = ctx.pxPerUnit;
+  const w = ctx.winding ?? 1;
+  const clear = clearancesFor(n, s);
+  const p = pts[i]!;
+  if (!insideBounds(p, ctx.bounds)) return FAIL;
+
+  const area = signedArea(pts) * w;
+  if (!(area > 0)) return FAIL;
+  let margin = Math.sqrt(area) * s - clear.area;
+  margin = Math.min(
+    margin,
+    distance(at(pts, i - 1), p) * s - clear.neighbor,
+    distance(p, at(pts, i + 1)) * s - clear.neighbor,
+  );
+  if (n === 3) {
+    for (const k of [i - 1, i, i + 1]) {
+      const t = turnSlack(pts, k, w, s, clear);
+      if (t === null) return FAIL;
+      margin = Math.min(margin, t);
+    }
+  }
+  // The two sides that moved, against every side they share no point with.
+  if (n >= 4) {
+    for (const e of [i - 1, i]) {
+      const edge = (e + n) % n;
+      for (let j = 0; j < n; j++) {
+        const apart = (j - edge + n) % n;
+        if (apart === 0 || apart === 1 || apart === n - 1) continue;
+        const g = edgeSlack(pts, edge, j, s, clear);
+        if (g === null) return FAIL;
+        margin = Math.min(margin, g);
+      }
+    }
+  }
+  return { ok: true, margin };
+}
+
+function insideBounds(p: Point, bounds: Bounds): boolean {
+  const tol = 1e-6;
+  return (
+    Number.isFinite(p.x) &&
+    Number.isFinite(p.y) &&
+    p.x >= bounds.minX - tol &&
+    p.x <= bounds.maxX + tol &&
+    p.y >= bounds.minY - tol &&
+    p.y <= bounds.maxY + tol
+  );
+}
+
+/** Slack of corner k's turn clearance in pixels, or null if the corner is flat or turns the wrong way. */
+function turnSlack(pts: readonly Point[], k: number, w: number, s: number, clear: Clearances): number | null {
+  const a = at(pts, k - 1);
+  const b = at(pts, k);
+  const c = at(pts, k + 1);
+  const turn = cross(sub(b, a), sub(c, b)) * w;
+  if (!(turn > 0)) return null;
+  const span = distance(a, c);
+  if (span < 1e-12) return null;
+  // |cross(b − a, c − b)| / |c − a| is b's distance from the line a–c.
+  return (turn / span) * s - clear.turn;
+}
+
+/** Slack between sides i and j in pixels, or null if they touch. */
+function edgeSlack(pts: readonly Point[], i: number, j: number, s: number, clear: Clearances): number | null {
+  const a = pts[i]!;
+  const b = at(pts, i + 1);
+  const c = pts[j]!;
+  const d = at(pts, j + 1);
+  if (segmentsIntersect(a, b, c, d)) return null;
+  return separatedDistance(a, b, c, d) * s - clear.edge;
 }
 
 /**

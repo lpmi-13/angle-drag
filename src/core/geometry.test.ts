@@ -1,0 +1,172 @@
+import { describe, expect, it } from "vitest";
+import {
+  BOARD_BOUNDS,
+  CLEARANCE_PX,
+  angleSum,
+  evaluatePolygon,
+  interiorAngles,
+  isValidPolygon,
+  segmentDistance,
+  signedArea,
+  type Point,
+  type ValidityContext,
+} from "./geometry";
+import { MAX_POINTS, MIN_POINTS, initialTriangle, regularSlots } from "./regularPolygon";
+
+const desktop: ValidityContext = { bounds: BOARD_BOUNDS, pxPerUnit: 0.5 };
+const phone: ValidityContext = { bounds: BOARD_BOUNDS, pxPerUnit: 0.22 };
+const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+
+describe("interiorAngles", () => {
+  it("reads 60° at every corner of the starting triangle", () => {
+    for (const a of interiorAngles(initialTriangle())) expect(a).toBeCloseTo(60, 9);
+  });
+
+  it("reads 90° at every corner of a regular square", () => {
+    for (const a of interiorAngles(regularSlots(4, { x: 0, y: 0 }, 300))) expect(a).toBeCloseTo(90, 9);
+  });
+
+  it("gives every regular n-gon (n − 2) × 180° in total, shared equally", () => {
+    for (let n = MIN_POINTS; n <= MAX_POINTS; n++) {
+      const angles = interiorAngles(regularSlots(n, { x: 12, y: -30 }, 350));
+      expect(sum(angles)).toBeCloseTo(angleSum(n), 9);
+      for (const a of angles) expect(a).toBeCloseTo(angleSum(n) / n, 9);
+    }
+  });
+
+  it("changes only the dragged corner and its neighbors", () => {
+    const square = regularSlots(4, { x: 0, y: 0 }, 300);
+    const moved = square.slice();
+    moved[0] = { x: moved[0]!.x + 60, y: moved[0]!.y - 40 };
+    const before = interiorAngles(square);
+    const after = interiorAngles(moved);
+    expect(after).toHaveLength(4);
+    expect(after[2]).toBeCloseTo(before[2]!, 9);
+    expect(after[0]).not.toBeCloseTo(before[0]!, 3);
+    expect(after[1]).not.toBeCloseTo(before[1]!, 3);
+    expect(after[3]).not.toBeCloseTo(before[3]!, 3);
+    expect(sum(after)).toBeCloseTo(360, 9);
+  });
+
+  it("reads a straight angle as 180° and a reflex corner as more than 180°", () => {
+    const withMidpoint: Point[] = [
+      { x: 0, y: -100 },
+      { x: 100, y: 100 },
+      { x: 0, y: 100 },
+      { x: -100, y: 100 },
+    ];
+    expect(interiorAngles(withMidpoint)[2]).toBeCloseTo(180, 9);
+    const dart: Point[] = [
+      { x: 0, y: -100 },
+      { x: 100, y: 100 },
+      { x: 0, y: 40 },
+      { x: -100, y: 100 },
+    ];
+    const angles = interiorAngles(dart);
+    expect(angles[2]).toBeGreaterThan(180);
+    expect(sum(angles)).toBeCloseTo(360, 9);
+  });
+});
+
+describe("evaluatePolygon", () => {
+  it("accepts every regular shape the app can make, on a phone", () => {
+    expect(isValidPolygon(initialTriangle(), phone)).toBe(true);
+    for (let n = MIN_POINTS; n <= MAX_POINTS; n++) {
+      expect(isValidPolygon(regularSlots(n, { x: 0, y: 0 }, 420), phone)).toBe(true);
+    }
+  });
+
+  it("stops a corner the turn clearance before the opposite side", () => {
+    // Base from (−200, 100) to (200, 100); apex straight above it.
+    const apexAt = (gapPx: number): Point[] => [
+      { x: 0, y: 100 - gapPx / desktop.pxPerUnit },
+      { x: 200, y: 100 },
+      { x: -200, y: 100 },
+    ];
+    expect(isValidPolygon(apexAt(CLEARANCE_PX.turn + 0.05), desktop)).toBe(true);
+    expect(isValidPolygon(apexAt(CLEARANCE_PX.turn - 0.05), desktop)).toBe(false);
+    expect(isValidPolygon(apexAt(0), desktop)).toBe(false);
+    // Past the base the winding reverses: a hard failure, whatever the clearance.
+    expect(evaluatePolygon(apexAt(-40), desktop).ok).toBe(false);
+  });
+
+  it("keeps a nearly flat corner from becoming flat", () => {
+    const s = desktop.pxPerUnit;
+    const square = (bulgePx: number): Point[] => [
+      { x: -200, y: -200 },
+      { x: 0, y: -200 - bulgePx / s }, // between two top corners
+      { x: 200, y: -200 },
+      { x: 200, y: 200 },
+      { x: -200, y: 200 },
+    ];
+    expect(isValidPolygon(square(CLEARANCE_PX.turn + 0.05), desktop)).toBe(true);
+    expect(isValidPolygon(square(CLEARANCE_PX.turn - 0.05), desktop)).toBe(false);
+    expect(evaluatePolygon(square(0), desktop).ok).toBe(false);
+    expect(evaluatePolygon(square(-1e-7), desktop).ok).toBe(false);
+  });
+
+  it("keeps neighboring points far enough apart to grab separately", () => {
+    const s = desktop.pxPerUnit;
+    // A pentagon whose two top corners close in on each other.
+    const shape = (apartPx: number): Point[] => {
+      const dx = apartPx / s / 2;
+      return [
+        { x: -300, y: 100 },
+        { x: -dx, y: -300 },
+        { x: dx, y: -300 },
+        { x: 300, y: 100 },
+        { x: 0, y: 300 },
+      ];
+    };
+    expect(isValidPolygon(shape(CLEARANCE_PX.neighbor + 0.5), desktop)).toBe(true);
+    const close = evaluatePolygon(shape(CLEARANCE_PX.neighbor - 0.5), desktop);
+    expect(close.ok).toBe(true);
+    expect(close.margin).toBeCloseTo(-0.5, 6);
+  });
+
+  it("keeps opposite sides of a thin shape apart", () => {
+    const s = desktop.pxPerUnit;
+    const strip = (heightPx: number): Point[] => [
+      { x: -300, y: -heightPx / s / 2 },
+      { x: 300, y: -heightPx / s / 2 },
+      { x: 300, y: heightPx / s / 2 },
+      { x: -300, y: heightPx / s / 2 },
+    ];
+    expect(isValidPolygon(strip(40), desktop)).toBe(true);
+    const thin = evaluatePolygon(strip(6), desktop);
+    expect(thin.ok).toBe(true);
+    expect(thin.margin).toBeLessThan(0);
+  });
+
+  it("measures the gap between edges that share no point", () => {
+    expect(segmentDistance({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 4 }, { x: 10, y: 4 })).toBeCloseTo(4, 9);
+    expect(segmentDistance({ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }, { x: 10, y: 0 })).toBe(0);
+  });
+
+  it("rejects crossed edges, reversed winding and points outside the region", () => {
+    const bowTie: Point[] = [
+      { x: -100, y: -100 },
+      { x: 100, y: 100 },
+      { x: 100, y: -100 },
+      { x: -100, y: 100 },
+    ];
+    expect(evaluatePolygon(bowTie, desktop).ok).toBe(false);
+    const reversed = initialTriangle().slice().reverse();
+    expect(signedArea(reversed)).toBeLessThan(0);
+    expect(evaluatePolygon(reversed, desktop).ok).toBe(false);
+    const outside = initialTriangle().map((p, i) => (i === 0 ? { ...p, y: -501 } : p));
+    expect(evaluatePolygon(outside, desktop).ok).toBe(false);
+  });
+
+  it("measures clearances in screen pixels, so a smaller board is stricter", () => {
+    const small: Point[] = regularSlots(10, { x: 0, y: 0 }, 140);
+    expect(isValidPolygon(small, desktop)).toBe(true);
+    expect(isValidPolygon(small, phone)).toBe(false);
+  });
+
+  it("allows a lowered floor for gestures that start out tight", () => {
+    const small: Point[] = regularSlots(10, { x: 0, y: 0 }, 140);
+    const { margin } = evaluatePolygon(small, phone);
+    expect(isValidPolygon(small, phone, margin - 1e-9)).toBe(true);
+  });
+});
